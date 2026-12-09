@@ -366,6 +366,160 @@ def test_warmup():
         later = run_pass(cfg, provider, None, Universe(cfg), dry_run=True, now=now + timedelta(minutes=1))
         ok(later == 0, "a baselined name does not alert afterwards")
 
+# --------------------------------------------------------- repeat alerts ----
+def _one_mover_fixture(tmp, pct, symbol="AUID", tag=None):
+    """A snapshot file where only AUID moved, by pct, and nothing else did."""
+    with open(os.path.join(ROOT, "fixtures", "snapshots_demo.json"), encoding="utf-8") as fh:
+        data = json.load(fh)
+    for row in data["snapshots"]:
+        pre = float(row["pre_close"])
+        row["price"] = f"{pre * (1 + pct / 100):.4f}" if row["symbol"] == symbol else row["pre_close"]
+    path = os.path.join(tmp, f"snap_{tag or pct}.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh)
+    return path
+
+
+def _read_state(tmp):
+    return json.load(open(os.path.join(tmp, "movers.json")))
+
+
+def test_followups():
+    print("repeat alerts up the ladder")
+    cfg = load_movers(None)
+    ok(movers.move_step(4.9, cfg) is None, "below the bar is no step")
+    ok(movers.move_step(5.0, cfg) == 5.0, "the crossing is the entry rung")
+    ok(movers.move_step(9.99, cfg) == 5.0, "still the entry rung below 10%")
+    ok(movers.move_step(10.0, cfg) == 10.0, "10% is the first follow-up rung")
+    ok(movers.move_step(25.5, cfg) == 20.0, "25.5% sits on the 20% rung")
+    ok(movers.move_step(125.05, cfg) == 120.0, "125% sits on the 120% rung")
+
+    at = datetime(2026, 12, 9, 11, 54, tzinfo=NY)
+    m = movers.Mover("FFAI", 10.4, 0.44, 0.3987, 94_550_000, at)
+    lines = movers.format_alert(m, minute_volume=150_100, cfg=cfg, level=10,
+                                followup=1).split("\n")
+    ok(lines[0] == "🚀 استمرار", f"continuation header, not a fresh buy ({lines[0]})")
+    ok(lines[2] == "🔹 الحالة | حركة 10%", f"level named in the message ({lines[2]})")
+    ok(lines[-2] == "🔂 متابعة رقم 1", f"follow-up is numbered ({lines[-2]})")
+    ok(lines[-1] == "⏰ الوقت | 11:54:00", "time stays last")
+    ok("🔂" not in movers.format_alert(m, cfg=cfg), "a first alert carries no counter line")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg2 = load_movers(os.path.join(ROOT, "config.movers.fixture.json"))
+        cfg2["state_dir"] = tmp
+        cfg2["warmup_quiet"] = False
+        cfg2["baseline_digest"] = False
+        cfg2["enable_volume_alerts"] = False
+        cfg2["send_gap_seconds"] = 0
+        now = datetime(2026, 12, 9, 11, 45, tzinfo=NY)
+
+        def run(pct, minute, tag=None):
+            provider = FixtureProvider(_one_mover_fixture(tmp, pct, tag=tag))
+            return run_pass(cfg2, provider, None, Universe(cfg2), dry_run=True,
+                            now=now + timedelta(minutes=minute))
+
+        ok(run(5.5, 0) == 1, "first crossing alerts once")
+        entry = _read_state(tmp)["alerted"]["move:AUID"]
+        ok(entry["level"] == 5.0 and entry["followups"] == 0,
+           f"crossing recorded at the entry rung ({entry})")
+
+        ok(run(12.0, 1) == 1, "12% sends one follow-up")
+        entry = _read_state(tmp)["alerted"]["move:AUID"]
+        ok(entry["level"] == 10.0 and entry["followups"] == 1, f"follow-up 1 recorded ({entry})")
+
+        ok(run(12.5, 2) == 0, "same rung does not repeat")
+        ok(run(22.0, 3) == 1, "22% sends the second follow-up")
+        ok(run(35.0, 4) == 1, "35% sends the third follow-up")
+        ok(run(65.0, 5) == 1, "65% sends a fourth, so no cap stops it")
+        entry = _read_state(tmp)["alerted"]["move:AUID"]
+        ok(entry["level"] == 60.0 and entry["followups"] == 4, f"ladder kept going ({entry})")
+
+        ok(run(4.0, 6) == 0, "a pullback under 4.5% sends nothing")
+        ok(_read_state(tmp)["alerted"]["move:AUID"].get("armed") is True, "the pullback re-arms the name")
+        ok(run(5.6, 7) == 1, "a fresh cross after the pullback alerts again")
+        entry = _read_state(tmp)["alerted"]["move:AUID"]
+        ok(entry["level"] == 5.0 and entry["followups"] == 0,
+           f"the fresh cross starts a new sequence ({entry})")
+
+        ok(run(4.9, 8) == 0, "chop just under the entry line stays quiet")
+
+    # a burst of many crossings is paced, strongest first, and the rest wait
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg3 = load_movers(os.path.join(ROOT, "config.movers.fixture.json"))
+        cfg3["state_dir"] = tmp
+        cfg3["warmup_quiet"] = False
+        cfg3["baseline_digest"] = False
+        cfg3["enable_volume_alerts"] = False
+        cfg3["send_gap_seconds"] = 0
+        cfg3["max_alerts_per_poll"] = 3
+        with open(os.path.join(ROOT, "fixtures", "snapshots_demo.json"), encoding="utf-8") as fh:
+            data = json.load(fh)
+        movers_only = []
+        for i, row in enumerate(data["snapshots"]):
+            pre = float(row["pre_close"])
+            pct = 6 + i
+            row["price"] = f"{pre * (1 + pct / 100):.4f}"
+            row["turnover"] = "5000000"
+            movers_only.append((row["symbol"], pct))
+        path = os.path.join(tmp, "burst.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        now = datetime(2026, 12, 9, 11, 45, tzinfo=NY)
+        first = run_pass(cfg3, FixtureProvider(path), None, Universe(cfg3), dry_run=True, now=now)
+        ok(first == 3, f"one poll sends at most the ceiling ({first})")
+        second = run_pass(cfg3, FixtureProvider(path), None, Universe(cfg3), dry_run=True,
+                          now=now + timedelta(minutes=1))
+        ok(second == min(3, len(movers_only) - 3), f"the rest follow on the next poll ({second})")
+        alerted = set(_read_state(tmp)["alerted"].keys())
+        strongest = sorted(movers_only, key=lambda kv: -kv[1])[:3]
+        ok(all(f"move:{sym}" in alerted for sym, _ in strongest),
+           "the strongest names go first")
+
+
+# ------------------------------------------------------------- block digest ---
+def test_digest():
+    print("block digest")
+    cfg = load_movers(None)
+    at = datetime(2026, 12, 9, 11, 54, tzinfo=NY)
+    ms = [
+        movers.Mover("AAA", 12.34, 2.5, 2.0, 3_000_000, at),
+        movers.Mover("BBB", 125.05, 0.2102, 0.0934, 94_550_000, at),
+        movers.Mover("CCC", 5.02, 40.055, 38.14, 296_770_000, at),
+    ]
+    lines = movers.format_digest(ms, at, cfg).split("\n")
+    ok(lines[0] == "📊 فوق 5% دلوقتي", f"digest header ({lines[0]})")
+    ok(lines[1] == "🔢 العدد | 3", f"digest count ({lines[1]})")
+    ok(lines[2] == "⏰ الوقت | 11:54", f"digest time ({lines[2]})")
+    names = [l for l in lines if l.startswith("🔹 ")]
+    ok(names == ["🔹 BBB | +125.0%", "🔹 AAA | +12.3%", "🔹 CCC | +5.0%"],
+       f"digest sorted by move, strongest first ({names})")
+    ok("💰 0.2102$ | 💵 94.55M$" in lines, "digest row carries price and turnover")
+    ok(sum(1 for l in lines if l.startswith("🔹 ")) == 3, "one block per name")
+
+    many = [movers.Mover(f"S{i:02d}", 20 - i, 1.0, 0.9, 2_000_000, at) for i in range(30)]
+    capped = movers.format_digest(many, at, cfg).split("\n")
+    ok(sum(1 for l in capped if l.startswith("🔹 ")) == cfg["digest_cap"],
+       f"cap limits the listed names ({cfg['digest_cap']})")
+    ok(capped[-1] == "➕ وكمان 5 سهم فوق الحد", f"tail counts the hidden names ({capped[-1]})")
+    ok("🔢 العدد | 30" in capped, "header counts every qualifier, not just the listed ones")
+
+    empty = movers.format_digest([], at, cfg).split("\n")
+    ok(empty[:2] == ["📊 فوق 5% دلوقتي", "🔢 العدد | 0"], "a quiet block still says zero")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg2 = load_movers(os.path.join(ROOT, "config.movers.fixture.json"))
+        cfg2["state_dir"] = tmp
+        provider = FixtureProvider(os.path.join(ROOT, "fixtures", "snapshots_demo.json"))
+        now = datetime(2026, 12, 9, 11, 45, tzinfo=NY)
+        sent = run_pass(cfg2, provider, None, Universe(cfg2), dry_run=True, now=now, digest=True)
+        ok(sent == 1, f"the digest counts as one message ({sent})")
+        state = json.load(open(os.path.join(tmp, "movers.json")))
+        ok(any(k.startswith("move:AUID") for k in state["alerted"]),
+           "names listed in the digest are baselined")
+        after = run_pass(cfg2, provider, None, Universe(cfg2), dry_run=True, now=now + timedelta(minutes=1))
+        ok(after == 0, "no individual repeat for a name the digest already listed")
+
+
 # ------------------------------------------------- bars built from snapshots ---
 def test_volbuild():
     print("volbuild")
@@ -537,6 +691,8 @@ if __name__ == "__main__":
     test_movers_end_to_end()
     test_session_windows()
     test_warmup()
+    test_digest()
+    test_followups()
     test_run_deadline()
     test_volbuild()
     test_stale_bar_guard()

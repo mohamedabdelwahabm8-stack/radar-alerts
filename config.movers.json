@@ -11,5 +11,11 @@
   "rearm_step_pct": 0,
   "direction": "up",
   "show_liquidity": true,
-  "spike_max_bar_age_minutes": 10
+  "spike_max_bar_age_minutes": 10,
+  "baseline_digest": true,
+  "digest_cap": 25,
+  "followup_step_pct": 10,
+  "rearm_below_pct": 4.5,
+  "max_alerts_per_poll": 20,
+  "send_gap_seconds": 1.0
 }

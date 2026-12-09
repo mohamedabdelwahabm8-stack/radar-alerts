@@ -71,7 +71,13 @@ MOVERS_DEFAULTS: dict = {
     "bars_count": 30,                   # 5-min bars pulled per symbol for the check
     "bar_settle_seconds": 20,           # wait this long after the bar closes
     "spike_max_bar_age_minutes": 10,    # ignore a spike whose bar is older than this
-    "warmup_quiet": True,               # first pass of the session sets a baseline, no alerts
+    "warmup_quiet": True,           # first pass sets a baseline instead of alerting
+    "baseline_digest": True,        # ... and sends that baseline as one digest message
+    "digest_cap": 25,               # names listed per digest; the rest are counted
+    "followup_step_pct": 10,        # repeat alert at every further 10% move
+    "rearm_below_pct": 4.5,         # a name that falls under this can alert on a fresh cross
+    "max_alerts_per_poll": 20,      # ceiling per poll; the rest go out on the next one
+    "send_gap_seconds": 1.0,        # pacing between sends to the same chat
     "volume_requires_up": True,         # a volume spike on a falling name is not an alert
 
     # --- polling ---------------------------------------------------------

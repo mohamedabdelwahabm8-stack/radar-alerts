@@ -186,6 +186,53 @@ def find_movers(rows: list[dict], cfg: dict, now: datetime | None = None) -> lis
     return out
 
 
+def format_digest(movers: list["Mover"], now: datetime | None = None,
+                  cfg: dict | None = None, cap: int | None = None) -> str:
+    """Every name above the bar in one message, sent at the start of a block.
+
+    📊 فوق 5% دلوقتي
+    🔢 العدد | 41
+    ⏰ الوقت | 11:54
+
+    🔹 FFAI | +125.1%
+    💰 0.2102$ | 💵 94.55M$
+    ...
+    ➕ وكمان 16 سهم فوق الحد
+
+    One block per name, strongest first. The tail line appears only when the
+    list is longer than the cap, so the count in the header always matches the
+    real number of qualifying names.
+    """
+    cfg = cfg or {}
+    if cap is None:
+        cap = int(cfg.get("digest_cap", 25))
+    ordered = sorted(movers, key=lambda m: -m.pct)
+    shown = ordered[:cap] if cap and cap > 0 else ordered
+    stamp = now or (ordered[0].at if ordered else None)
+    threshold = cfg.get("move_pct", 5)
+
+    lines = [
+        f"📊 فوق {threshold:g}% دلوقتي",
+        f"🔢 العدد | {len(ordered)}",
+        f"⏰ الوقت | {stamp.strftime('%H:%M') if stamp else '--:--'}",
+    ]
+    if shown:
+        lines.append("")
+        for i, mover in enumerate(shown):
+            if i:
+                lines.append("")
+            lines.append(f"🔹 {mover.symbol} | +{mover.pct:.1f}%")
+            row = f"💰 {fmt_price(mover.price)}"
+            if cfg.get("show_liquidity", True) and mover.dollar_volume:
+                row += f" | 💵 {fmt_money(mover.dollar_volume)}"
+            lines.append(row)
+        hidden = len(ordered) - len(shown)
+        if hidden > 0:
+            lines.append("")
+            lines.append(f"➕ وكمان {hidden} سهم فوق الحد")
+    return "\n".join(lines)
+
+
 def fmt_price(price: float) -> str:
     return f"{price:.4f}$" if price < 1 else f"{price:.2f}$"
 
@@ -213,7 +260,9 @@ def fmt_vol(value: float) -> str:
 
 def format_alert(mover: Mover | None = None, spike: VolumeSpike | None = None,
                  minute_volume: float | None = None, pct: float | None = None,
-                 liquidity: float | None = None, cfg: dict | None = None) -> str:
+                 liquidity: float | None = None, cfg: dict | None = None,
+                 level: float | None = None,
+                 followup: int | None = None) -> str:
     """Stacked message in the shape he asked for, one field per line.
 
     🚀 شراء
@@ -239,7 +288,10 @@ def format_alert(mover: Mover | None = None, spike: VolumeSpike | None = None,
         pct = mover.pct
 
     lines = []
-    if mover is not None and spike is not None:
+    if followup:
+        # a continuation of a move we already flagged, not a fresh crossing
+        lines.append("🚀 استمرار | 🔊 فوليوم" if spike is not None else "🚀 استمرار")
+    elif mover is not None and spike is not None:
         lines.append("🚀 شراء | 🔊 فوليوم")
     elif mover is not None:
         lines.append("🚀 شراء")
@@ -247,7 +299,7 @@ def format_alert(mover: Mover | None = None, spike: VolumeSpike | None = None,
         lines.append("🔊 فوليوم")
 
     lines.append(f"🔹 الرمز | {symbol}")
-    threshold = cfg.get("move_pct", 5)
+    threshold = level if level is not None else cfg.get("move_pct", 5)
     if mover is not None and spike is not None:
         lines.append(f"🔹 الحالة | حركة {threshold:g}% + فوليوم {spike.multiple:.1f}x")
     elif mover is not None:
@@ -271,6 +323,9 @@ def format_alert(mover: Mover | None = None, spike: VolumeSpike | None = None,
         # session turnover when we have it; the alert's own dollar figure otherwise
         dollar = liquidity if liquidity is not None else (mover.dollar_volume if mover else spike.dollar_volume)
         lines.append(f"💵 السيولة | {fmt_money(dollar)}")
+
+    if followup:
+        lines.append(f"🔂 متابعة رقم {followup}")
 
     lines.append(f"⏰ الوقت | {at.astimezone(NY).strftime('%H:%M:%S')}")
     return "\n".join(lines)
@@ -346,5 +401,32 @@ def should_alert(state: dict, kind: str, symbol: str, value: float, cfg: dict, s
     return False
 
 
-def record_alert(state: dict, kind: str, symbol: str, value: float, at: datetime) -> None:
-    state["alerted"][_key(kind, symbol)] = {"value": value, "ts": at.isoformat()}
+def move_step(pct: float | None, cfg: dict) -> float | None:
+    """The rung of the ladder a move has reached: the entry threshold below the
+    first step, then each 10% step (10, 20, 30, ...). None means below the bar."""
+    threshold = cfg.get("move_pct", 5)
+    step = cfg.get("followup_step_pct", 10)
+    if pct is None or pct < threshold:
+        return None
+    if pct < step:
+        return float(threshold)
+    return float(int(pct // step) * step)
+
+
+def record_alert(state: dict, kind: str, symbol: str, value: float, at: datetime,
+                 level: float | None = None, followup: bool = False) -> None:
+    """Remember that this name was alerted, and how far up the ladder it is.
+
+    level is the 10% rung the move had reached, so the next follow-up waits for
+    the next rung. followups counts continuation messages sent today; it resets
+    with the day because the state itself is per-day.
+    """
+    key = _key(kind, symbol)
+    previous = state["alerted"].get(key) or {}
+    entry = {"value": value, "ts": at.isoformat()}
+    if level is not None:
+        entry["level"] = float(level)
+    elif "level" in previous:
+        entry["level"] = previous["level"]
+    entry["followups"] = int(previous.get("followups", 0)) + 1 if followup else 0
+    state["alerted"][key] = entry

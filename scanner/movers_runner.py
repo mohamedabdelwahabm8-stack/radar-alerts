@@ -23,6 +23,8 @@ from . import volbuild
 from .config import load_movers
 from .movers import (
     find_movers,
+    format_digest,
+    move_step,
     pct_change,
     find_volume_spikes,
     format_alert,
@@ -145,7 +147,8 @@ def feed_for(cfg: dict, now: datetime) -> str | None:
     return cfg.get("feed_extended") or cfg.get("feed_regular") or None
 
 
-def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None) -> int:
+def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
+             digest: bool = False) -> int:
     now = now or datetime.now(NY)
     today = now.astimezone(NY).date().isoformat()
     feed = feed_for(cfg, now)
@@ -167,11 +170,51 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None) -> 
         # every poll feeds the local 1-minute / 5-minute series (volbuild)
         volbuild.observe(state, rows, now)
         pct_by = {row["symbol"]: pct_change(row) for row in rows}
-        warmup = cfg.get("warmup_quiet") and not state.get("warmed")
-        if cfg["enable_move_alerts"] and not warmup:
+        digest_due = bool(digest and rows and cfg.get("baseline_digest", True))
+        rearm_below = float(cfg.get("rearm_below_pct", 4.5))
+        warmup = cfg.get("warmup_quiet") and not state.get("warmed") and not digest_due
+        if cfg["enable_move_alerts"] and not warmup and not digest_due:
+            # One alert on every fresh cross of the entry threshold (re-armed
+            # once the name drops below the hysteresis line), then one alert per
+            # further 10% rung. No daily limit on either.
+            # names that fell back under the hysteresis line are armed again,
+            # so their next cross of the entry threshold is a new alert
+            for symbol, pct_now in pct_by.items():
+                if pct_now is None or pct_now >= rearm_below:
+                    continue
+                seen = state["alerted"].get(f"move:{symbol}")
+                if seen and not seen.get("armed"):
+                    seen["armed"] = True
             for mover in find_movers(rows, cfg, now):
-                if should_alert(state, "move", mover.symbol, mover.pct, cfg, "rearm_step_pct"):
-                    pending.setdefault(mover.symbol, {})["mover"] = mover
+                step = move_step(mover.pct, cfg)
+                seen = state["alerted"].get(f"move:{mover.symbol}")
+                if seen is None:
+                    pending.setdefault(mover.symbol, {}).update({
+                        "mover": mover,
+                        "level": cfg["move_pct"],
+                        "state_level": step if step is not None else cfg["move_pct"],
+                        "followup": None,
+                    })
+                    continue
+                if step is None:
+                    continue
+                if seen.get("armed"):
+                    pending.setdefault(mover.symbol, {}).update({
+                        "mover": mover,
+                        "level": cfg["move_pct"],
+                        "state_level": step,
+                        "followup": None,
+                        "rearm": True,
+                    })
+                    continue
+                done = float(seen.get("level", cfg["move_pct"]))
+                if step > done:
+                    pending.setdefault(mover.symbol, {}).update({
+                        "mover": mover,
+                        "level": step,
+                        "state_level": step,
+                        "followup": int(seen.get("followups", 0)) + 1,
+                    })
 
     # Preload the 5-minute baseline once per session from whatever history the
     # provider can serve; after that the bars come from the poll stream.
@@ -188,12 +231,37 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None) -> 
                         exc, cfg["spike_lookback"] * 5)
         state["bars_seeded_date"] = today
 
-    if cfg.get("warmup_quiet") and not state.get("warmed") and rows:
+    digest_sent = 0
+    if digest_due:
+        # Start of a block: he wants the whole picture, not silence. Everything
+        # already past the threshold goes out as one message, strongest first,
+        # and is recorded so those names do not each alert again today.
+        baseline = find_movers(rows, cfg, now)
+        text = format_digest(baseline, now, cfg)
+        ok_sent = False
+        if dry_run or tg is None:
+            print(text)
+            ok_sent = True
+        else:
+            try:
+                tg.send_message(text)
+                ok_sent = True
+            except TelegramError as exc:
+                log.error("telegram failed (digest): %s", exc)
+        for mover in baseline:
+            record_alert(state, "move", mover.symbol, mover.pct, now,
+                         level=move_step(mover.pct, cfg))
+        state["warmed"] = True
+        digest_sent = 1 if ok_sent else 0
+        log.info("digest: %d symbols already past %.1f%% sent as one message (ok=%s)",
+                 len(baseline), cfg["move_pct"], ok_sent)
+    elif cfg.get("warmup_quiet") and not state.get("warmed") and rows:
         # Everything already past the threshold at startup is old news, not a
         # move we watched happen. Record it so only new crossings alert.
         baseline = find_movers(rows, cfg, now)
         for mover in baseline:
-            record_alert(state, "move", mover.symbol, mover.pct, now)
+            record_alert(state, "move", mover.symbol, mover.pct, now,
+                         level=move_step(mover.pct, cfg))
         state["warmed"] = True
         log.info("warm-up: %d symbols already past %.1f%% recorded as baseline",
                  len(baseline), cfg["move_pct"])
@@ -239,9 +307,20 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None) -> 
                 log.warning("1-minute volume unavailable (%s)", exc)
 
     sent = 0
-    for symbol, hit in pending.items():
+    ceiling = int(cfg.get("max_alerts_per_poll", 20))
+    gap = float(cfg.get("send_gap_seconds", 1.0))
+    ordered = sorted(
+        pending.items(),
+        key=lambda kv: -((kv[1]["mover"].pct if kv[1].get("mover") else 0.0)),
+    )
+    for symbol, hit in ordered:
+        if sent >= ceiling:
+            log.info("send ceiling %d reached; %d alert(s) wait for the next poll",
+                     ceiling, len(pending) - sent)
+            break
         mover = hit.get("mover")
         spike = hit.get("spike")
+        followup_n = hit.get("followup")
         line = format_alert(
             mover,
             spike,
@@ -249,6 +328,8 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None) -> 
             pct=pct_by.get(symbol),
             liquidity=dollar_by.get(symbol),
             cfg=cfg,
+            level=hit.get("level"),
+            followup=followup_n or None,
         )
         ok = False
         if dry_run or tg is None:
@@ -257,15 +338,20 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None) -> 
             try:
                 tg.send_message(line)
                 ok = True
+                time.sleep(gap)
             except TelegramError as exc:
                 log.error("telegram failed: %s", exc)
         if mover is not None:
-            record_alert(state, "move", symbol, mover.pct, now)
+            if hit.get("rearm"):
+                state["alerted"].pop(f"move:{symbol}", None)
+            record_alert(state, "move", symbol, mover.pct, now,
+                         level=hit.get("state_level"), followup=bool(followup_n))
         if spike is not None:
             record_alert(state, "vol", symbol, spike.multiple, now)
         log_alert(cfg, mover or spike, line, ok)
         sent += 1
 
+    sent += digest_sent
     save_state(cfg, state)
     log.info("poll %s: %d symbols, %d snapshots, %d spikes, %d alert(s)",
              now.strftime("%H:%M"), len(symbols), len(rows), len(spikes), sent)
@@ -287,6 +373,7 @@ def loop(cfg, provider, tg, run_for_minutes: float | None = None) -> None:
         "mover bot starting | provider=%s | move %.1f%% | volume %.1fx | min liquidity %s",
         provider.name, cfg["move_pct"], cfg["volume_spike_mult"], cfg["min_dollar_volume"],
     )
+    first_pass = True
     while True:
         now = datetime.now(NY)
         if deadline and now >= deadline:
@@ -301,7 +388,7 @@ def loop(cfg, provider, tg, run_for_minutes: float | None = None) -> None:
             time.sleep(sleep)
             continue
         try:
-            run_pass(cfg, provider, tg, universe)
+            run_pass(cfg, provider, tg, universe, digest=first_pass)
         except ProviderError as exc:
             log.error("provider error: %s", exc)
             time.sleep(min(300, cfg["poll_seconds"] * 5))
@@ -310,6 +397,7 @@ def loop(cfg, provider, tg, run_for_minutes: float | None = None) -> None:
             log.exception("pass failed: %s", exc)
             time.sleep(30)
             continue
+        first_pass = False
         nap = cfg["poll_seconds"]
         if deadline:
             nap = min(nap, max(1, (deadline - datetime.now(NY)).total_seconds()))
