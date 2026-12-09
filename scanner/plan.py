@@ -77,6 +77,16 @@ class Plan:
     why: str
     at: datetime
     liquidity: float | None = None
+    # the day percentage comes from the consolidated previous close, and the
+    # card has to say when the mark behind it is a delayed consolidated print
+    delayed: bool = False
+    delay_minutes: int | None = None
+
+    @property
+    def above_base_pct(self) -> float | None:
+        if not self.base.hi:
+            return None
+        return (self.price / self.base.hi - 1.0) * 100.0
 
     def to_dict(self) -> dict:
         return {
@@ -92,6 +102,9 @@ class Plan:
             "support": self.support,
             "resistance": self.resistance,
             "at": self.at.isoformat(),
+            "day_pct": round(self.day_pct, 2) if self.day_pct is not None else None,
+            "delayed": self.delayed,
+            "delay_minutes": self.delay_minutes,
         }
 
 
@@ -140,7 +153,8 @@ def _swings(bars: list[dict]) -> list[float]:
 
 def build_plan(symbol: str, today: list[dict], prior_sessions: list[list[dict]],
                price: float, cfg: dict | None = None, now: datetime | None = None,
-               liquidity: float | None = None) -> Plan | None:
+               liquidity: float | None = None, day_pct: float | None = None,
+               delayed: bool = False, delay_minutes: int | None = None) -> Plan | None:
     cfg = cfg or {}
     now = now or datetime.now(NY)
     if len(today) < 6:
@@ -185,18 +199,22 @@ def build_plan(symbol: str, today: list[dict], prior_sessions: list[list[dict]],
            f"اتكسرت {brk_t} على {base.brk_volume/1000:.1f}K سهم مقابل متوسط "
            f"{base.base_volume/1000:.1f}K")
 
-    return Plan(symbol=symbol, price=price, day_pct=None, base=base, stop=round(stop, 4),
+    return Plan(symbol=symbol, price=price, day_pct=day_pct, base=base, stop=round(stop, 4),
                 stop_pct=stop_pct, stop_note=stop_note, targets=targets, vwap=vwap,
-                support=support, resistance=resistance, why=why, at=now, liquidity=liquidity)
+                support=support, resistance=resistance, why=why, at=now, liquidity=liquidity,
+                delayed=delayed, delay_minutes=delay_minutes)
 
 
 def plan_from_bars(symbol: str, bars: list[dict], price: float, cfg: dict | None = None,
-                   now: datetime | None = None, liquidity: float | None = None) -> Plan | None:
+                   now: datetime | None = None, liquidity: float | None = None,
+                   day_pct: float | None = None, delayed: bool = False,
+                   delay_minutes: int | None = None) -> Plan | None:
     now = now or datetime.now(NY)
     sessions = split_sessions(bars, now)
     if not sessions:
         return None
-    return build_plan(symbol, sessions[-1], sessions[:-1], price, cfg, now, liquidity)
+    return build_plan(symbol, sessions[-1], sessions[:-1], price, cfg, now, liquidity,
+                      day_pct=day_pct, delayed=delayed, delay_minutes=delay_minutes)
 
 
 def format_plan(plan: Plan, cfg: dict | None = None) -> str:
@@ -208,13 +226,18 @@ def format_plan(plan: Plan, cfg: dict | None = None) -> str:
         f"🔹 الحالة | كسر قاعدة {p.base.bars * 5} دقيقة",
         "🟢 الاتجاه | صعود",
     ]
+    # the day percentage is not optional: he publishes it. It is measured from
+    # the consolidated previous close, never from an IEX-only one.
     if p.day_pct is not None:
-        day = f" ({p.day_pct:+.1f}% اليوم)"
-    elif p.base.hi:
-        day = f" ({(p.price / p.base.hi - 1) * 100:+.1f}% فوق القاعدة)"
+        lines.append(f"💰 السعر الحالي | {fmt_price(p.price)} ({p.day_pct:+.1f}% اليوم)")
     else:
-        day = ""
-    lines.append(f"💰 السعر الحالي | {fmt_price(p.price)}{day}")
+        lines.append(f"💰 السعر الحالي | {fmt_price(p.price)}")
+        lines.append("⚠️ نسبة اليوم | مش متاحة (مفيش إغلاق مجمع للجلسة السابقة)")
+    above = p.above_base_pct
+    if above is not None:
+        lines.append(f"📊 فوق القاعدة | {above:+.1f}%")
+    if p.delayed and p.delay_minutes:
+        lines.append(f"⏱ البيانات | سعر مجمع متأخر ~{p.delay_minutes} دقيقة")
     lines.append(f"🟦 منطقة الشراء | {fmt_price(p.base.lo)} - {fmt_price(p.base.hi)}")
     lines.append(f"🛑 الوقف | {fmt_price(p.stop)} (خسارة {p.stop_pct:.1f}% من أعلى المنطقة)")
     for i, (level, rung, note) in enumerate(p.targets, start=1):

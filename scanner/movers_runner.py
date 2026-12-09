@@ -309,7 +309,9 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
                 top = None
                 for cand in ranked:
                     plan = plan_from_bars(cand.symbol, (bars or {}).get(cand.symbol) or [],
-                                          cand.price, cfg, now, liquidity=cand.dollar_volume)
+                                          cand.price, cfg, now, liquidity=cand.dollar_volume,
+                                          day_pct=cand.pct, delayed=cand.delayed,
+                                          delay_minutes=cand.delay_minutes)
                     if plan is not None:
                         top = cand
                         break

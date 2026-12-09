@@ -570,6 +570,19 @@ def test_plan_card():
        f"rungs measured from the top of the zone ({tops})")
     ok(plan.stop < 100.3 * 0.95 + 1e-6, "stop is below the zone top by at least 5%")
 
+    # the day percentage is mandatory on the card, from the consolidated close
+    plan_pct = planmod.build_plan("TEST", bars, [], 101.5, cfg, now, liquidity=5_000_000,
+                                  day_pct=31.1, delayed=True, delay_minutes=15)
+    card_pct = planmod.format_plan(plan_pct, cfg).split("\n")
+    ok(any(l.startswith("💰 السعر الحالي |") and "(+31.1% اليوم)" in l for l in card_pct),
+       f"the price line always carries the day percentage ({[l for l in card_pct if l.startswith('💰')]})")
+    ok(any(l.startswith("📊 فوق القاعدة |") for l in card_pct),
+       "how far it is above the zone is a second line, never instead of the day %")
+    ok(any(l.startswith("⏱ البيانات | سعر مجمع متأخر ~15") for l in card_pct),
+       "a delayed mark is flagged on the card")
+    live_card = planmod.format_plan(plan, cfg)
+    ok("متأخر" not in live_card, "a live card carries no delay note")
+
     text = planmod.format_plan(plan, cfg)
     lines = text.split("\n")
     ok(lines[0] == "🧭 خطة TEST", f"card header ({lines[0]})")

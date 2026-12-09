@@ -61,7 +61,9 @@ def main(argv=None) -> int:
         if not snap:
             continue
         plan = plan_from_bars(sym, bars.get(sym) or [], snap["price"], cfg, now,
-                              liquidity=snap.get("dollar_volume"))
+                              liquidity=snap.get("dollar_volume"),
+                              day_pct=pct_change(snap), delayed=bool(snap.get("delayed")),
+                              delay_minutes=snap.get("delay_minutes"))
         if plan:
             plans.append(plan)
 
@@ -71,7 +73,6 @@ def main(argv=None) -> int:
 
     plans.sort(key=lambda p: -(p.day_pct or 0))
     best = plans[0]
-    best.day_pct = (best.price / snaps[best.symbol]["prev_close"] - 1) * 100
     card = format_plan(best, cfg)
     print(card)
     if args.send:
