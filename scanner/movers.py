@@ -155,7 +155,7 @@ def find_movers(rows: list[dict], cfg: dict, now: datetime | None = None) -> lis
         pct = pct_change(row)
         if pct is None:
             continue
-        if abs(pct) < cfg["move_pct"]:
+        if abs(pct) < cfg["move_pct"] - 1e-9:
             continue
         direction = cfg.get("direction", "both")
         if direction == "up" and pct < 0:
@@ -258,6 +258,81 @@ def fmt_vol(value: float) -> str:
     return f"{value:.0f}"
 
 
+@dataclass
+class Pop:
+    """A quick jump off the rolling low, on a volume burst."""
+
+    symbol: str
+    price: float
+    ref: float
+    pct: float          # how far above the reference the price is
+    multiple: float     # volume multiple of the last closed 5-minute bar
+    dollar_volume: float
+    at: datetime
+
+    def to_dict(self) -> dict:
+        return {
+            "kind": "pop",
+            "symbol": self.symbol,
+            "price": self.price,
+            "ref": self.ref,
+            "pct": round(self.pct, 2),
+            "multiple": self.multiple,
+            "dollar_volume": self.dollar_volume,
+            "at": self.at.isoformat(),
+        }
+
+
+def find_pops(bars_map: dict[str, list[dict]], prices: dict[str, float | None],
+              state: dict, cfg: dict, now: datetime | None = None,
+              volume_by: dict[str, float] | None = None) -> list[Pop]:
+    """Names that just popped off their rolling low on volume.
+
+    The day-percentage rule answers "how far is it up today"; this one answers
+    "did it just jump", which is what a name that went quiet and then moved
+    looks like. Both can fire for the same name.
+
+    Reference price: the lowest low of the last pop_window_minutes of 5-minute
+    bars, or the price of the last pop we alerted, whichever is higher. A price
+    that falls below its reference moves the reference down to the recent low,
+    so a pop after a fade is measured from the new base rather than from a stale
+    high. The volume condition is the existing spike test (last closed bar at
+    least N times the 20-bar average), passed in as volume_by.
+    """
+    now = now or datetime.now(NY)
+    window = int(cfg.get("pop_window_minutes", 30))
+    need = max(2, window // 5)
+    threshold = float(cfg.get("pop_pct", 5.0))
+    volume_by = volume_by or {}
+    pops = state.setdefault("pop", {})
+    out: list[Pop] = []
+    for symbol, bars in bars_map.items():
+        price = prices.get(symbol)
+        if not price or not bars:
+            continue
+        window_bars = bars[-need:]
+        if len(window_bars) < 2:
+            continue
+        low = min(float(b["l"]) for b in window_bars)
+        if low <= 0:
+            continue
+        stored = pops.get(symbol) or {}
+        ref = float(stored.get("ref") or low)
+        if price < ref:
+            ref = min(low, price)
+            pops[symbol] = {"ref": ref, "ts": now.isoformat()}
+        gain = (price / ref - 1.0) * 100.0
+        if gain < threshold - 1e-9:  # float noise must not eat an exact 5% jump
+            continue
+        multiple = volume_by.get(symbol)
+        if multiple is None:
+            continue  # no volume burst behind it: not the move he is after
+        out.append(Pop(symbol=symbol, price=price, ref=ref, pct=gain,
+                       multiple=float(multiple), dollar_volume=0.0, at=now))
+    out.sort(key=lambda p: -p.pct)
+    return out
+
+
 def format_alert(mover: Mover | None = None, spike: VolumeSpike | None = None,
                  minute_volume: float | None = None, pct: float | None = None,
                  liquidity: float | None = None, cfg: dict | None = None,
@@ -328,6 +403,35 @@ def format_alert(mover: Mover | None = None, spike: VolumeSpike | None = None,
         lines.append(f"🔂 متابعة رقم {followup}")
 
     lines.append(f"⏰ الوقت | {at.astimezone(NY).strftime('%H:%M:%S')}")
+    return "\n".join(lines)
+
+
+def format_pop_alert(pop: Pop, cfg: dict | None = None,
+                     liquidity: float | None = None) -> str:
+    """A jump off the low, in the same stacked shape as the other alerts.
+
+    🚀 قفزة
+    🔹 الرمز | AUID
+    🔹 الحالة | قفزة 5.4% من 1.5800$
+    🟢 الاتجاه | صعود
+    💰 السعر الحالي | 1.8100$ (+14.6% من القاع)
+    📊 فوليوم 5 دقايق | 4.2x
+    💵 السيولة | 12.50M$
+    ⏰ الوقت | 11:55:00
+    """
+    cfg = cfg or {}
+    lines = [
+        "🚀 قفزة",
+        f"🔹 الرمز | {pop.symbol}",
+        f"🔹 الحالة | قفزة {pop.pct:.1f}% من {fmt_price(pop.ref)}",
+        f"🟢 الاتجاه | {'صعود' if pop.pct >= 0 else 'هبوط'}",
+        f"💰 السعر الحالي | {fmt_price(pop.price)} (+{pop.pct:.1f}% من القاع)",
+        f"📊 فوليوم 5 دقايق | {pop.multiple:.1f}x",
+    ]
+    if cfg.get("show_liquidity"):
+        dollar = liquidity if liquidity is not None else pop.dollar_volume
+        lines.append(f"💵 السيولة | {fmt_money(dollar)}")
+    lines.append(f"⏰ الوقت | {pop.at.astimezone(NY).strftime('%H:%M:%S')}")
     return "\n".join(lines)
 
 
@@ -406,9 +510,9 @@ def move_step(pct: float | None, cfg: dict) -> float | None:
     first step, then each 10% step (10, 20, 30, ...). None means below the bar."""
     threshold = cfg.get("move_pct", 5)
     step = cfg.get("followup_step_pct", 10)
-    if pct is None or pct < threshold:
+    if pct is None or pct < threshold - 1e-9:
         return None
-    if pct < step:
+    if pct < step - 1e-9:
         return float(threshold)
     return float(int(pct // step) * step)
 

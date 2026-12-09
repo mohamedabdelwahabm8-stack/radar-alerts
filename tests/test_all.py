@@ -476,6 +476,52 @@ def test_followups():
            "the strongest names go first")
 
 
+# --------------------------------------------------- jump off the rolling low --
+def test_pop_alert():
+    print("jump off the rolling low")
+    cfg = load_movers(None)
+    now = datetime(2026, 12, 9, 11, 55, tzinfo=NY)
+    base = datetime(2026, 12, 9, 10, 30, tzinfo=NY)
+    bars = []
+    for i in range(12):
+        low = 1.58 if i < 6 else 1.60
+        bars.append({"t": base + timedelta(minutes=5 * i), "o": low, "h": low + 0.01,
+                     "l": low, "c": low + 0.005, "v": 1000})
+    bars_map = {"AAA": bars}
+    state = {"date": "2026-12-09"}
+
+    ok(movers.find_pops(bars_map, {"AAA": 1.60}, state, cfg, now, volume_by={"AAA": 4.0}) == [],
+       "no pop without the 5% jump")
+    ok(movers.find_pops(bars_map, {"AAA": 1.68}, state, cfg, now, volume_by={}) == [],
+       "no pop without a volume burst")
+    hits = movers.find_pops(bars_map, {"AAA": 1.68}, state, cfg, now, volume_by={"AAA": 4.0})
+    ok(len(hits) == 1, "pop fires on 5% off the low, with volume")
+    pop = hits[0]
+    ok(abs(pop.ref - 1.60) < 1e-9, f"reference is the rolling low ({pop.ref})")
+    ok(abs(pop.pct - 5.0) < 1e-9 and pop.multiple == 4.0, "pop carries the gain and the volume multiple")
+    ok(movers.find_pops(bars_map, {"AAA": 1.60}, state, cfg, now,
+                        volume_by={"AAA": 4.0}) == [], "the same low does not re-fire")
+
+    state["pop"]["AAA"] = {"ref": 1.68, "ts": now.isoformat()}
+    ok(movers.find_pops(bars_map, {"AAA": 1.70}, state, cfg, now, volume_by={"AAA": 4.0}) == [],
+       "after a pop the next one needs another 5% from the alert price")
+    again = movers.find_pops(bars_map, {"AAA": 1.77}, state, cfg, now, volume_by={"AAA": 4.0})
+    ok(len(again) == 1 and abs(again[0].ref - 1.68) < 1e-9, "a second pop measures from the last alert")
+
+    state["pop"]["AAA"] = {"ref": 1.90, "ts": now.isoformat()}
+    ok(movers.find_pops(bars_map, {"AAA": 1.62}, state, cfg, now, volume_by={"AAA": 4.0}) == [],
+       "a faded name does not pop off a stale high")
+    ok(abs(state["pop"]["AAA"]["ref"] - 1.60) < 1e-9, "the reference follows the price down")
+
+    lines = movers.format_pop_alert(pop, cfg, liquidity=12_500_000).split("\n")
+    ok(lines[0] == "🚀 قفزة", f"jump header ({lines[0]})")
+    ok(lines[2] == "🔹 الحالة | قفزة 5.0% من 1.60$", f"jump states the gain and the base ({lines[2]})")
+    ok(lines[4] == "💰 السعر الحالي | 1.68$ (+5.0% من القاع)", f"price line names the low ({lines[4]})")
+    ok(lines[5] == "📊 فوليوم 5 دقايق | 4.0x", f"volume multiple shown ({lines[5]})")
+    ok(lines[6] == "💵 السيولة | 12.50M$", "liquidity line")
+    ok(lines[-1] == "⏰ الوقت | 11:55:00", "time last")
+
+
 # ------------------------------------------------------------- block digest ---
 def test_digest():
     print("block digest")
@@ -693,6 +739,7 @@ if __name__ == "__main__":
     test_warmup()
     test_digest()
     test_followups()
+    test_pop_alert()
     test_run_deadline()
     test_volbuild()
     test_stale_bar_guard()

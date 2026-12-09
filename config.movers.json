@@ -17,5 +17,8 @@
   "followup_step_pct": 10,
   "rearm_below_pct": 4.5,
   "max_alerts_per_poll": 20,
-  "send_gap_seconds": 1.0
+  "send_gap_seconds": 1.0,
+  "pop_enabled": true,
+  "pop_pct": 5.0,
+  "pop_window_minutes": 30
 }

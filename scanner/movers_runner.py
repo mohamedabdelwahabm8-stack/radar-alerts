@@ -23,7 +23,9 @@ from . import volbuild
 from .config import load_movers
 from .movers import (
     find_movers,
+    find_pops,
     format_digest,
+    format_pop_alert,
     move_step,
     pct_change,
     find_volume_spikes,
@@ -273,7 +275,8 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
     due = (now - boundary).total_seconds() >= cfg["bar_settle_seconds"]
     already = state.get("last_bar") == boundary.isoformat()
     spikes: list = []
-    if cfg["enable_volume_alerts"] and due and not already:
+    pops: list = []
+    if (cfg["enable_volume_alerts"] or cfg.get("pop_enabled", True)) and due and not already:
         if getattr(provider, "supports_minute_bars", True):
             try:
                 bars_map = provider.fetch_bars(symbols, count=cfg["bars_count"], feed=feed)
@@ -282,14 +285,20 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
         else:
             bars_map = volbuild.bars_map(state, symbols)
         spikes = find_volume_spikes(bars_map, cfg, now)
-        for spike in spikes:
-            pct = pct_by.get(spike.symbol)
-            if pct is None:
-                pct = bar_direction(bars_map.get(spike.symbol) or [], now)
-            if cfg.get("volume_requires_up") and cfg.get("direction") == "up" and pct is not None and pct < 0:
-                continue  # up-only: a volume spike on a falling name is noise
-            if should_alert(state, "vol", spike.symbol, spike.multiple, cfg, "rearm_step_mult"):
-                pending.setdefault(spike.symbol, {})["spike"] = spike
+        if cfg["enable_volume_alerts"]:
+            for spike in spikes:
+                pct = pct_by.get(spike.symbol)
+                if pct is None:
+                    pct = bar_direction(bars_map.get(spike.symbol) or [], now)
+                if cfg.get("volume_requires_up") and cfg.get("direction") == "up" and pct is not None and pct < 0:
+                    continue  # up-only: a volume spike on a falling name is noise
+                if should_alert(state, "vol", spike.symbol, spike.multiple, cfg, "rearm_step_mult"):
+                    pending.setdefault(spike.symbol, {})["spike"] = spike
+        if cfg.get("pop_enabled", True):
+            # the jump needs a volume burst behind it: the spike test is the gate
+            prices = {row["symbol"]: row.get("price") for row in rows}
+            pops = find_pops(bars_map, prices, state, cfg, now,
+                             volume_by={s.symbol: s.multiple for s in spikes})
         state["last_bar"] = boundary.isoformat()
 
     dollar_by = {row["symbol"]: row.get("dollar_volume") for row in rows}
@@ -349,6 +358,29 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
         if spike is not None:
             record_alert(state, "vol", symbol, spike.multiple, now)
         log_alert(cfg, mover or spike, line, ok)
+        sent += 1
+
+    for pop in pops:
+        if sent >= ceiling:
+            log.info("send ceiling %d reached; %d jump alert(s) wait for the next bar",
+                     ceiling, len(pops))
+            break
+        line = format_pop_alert(pop, cfg, liquidity=dollar_by.get(pop.symbol))
+        ok = False
+        if dry_run or tg is None:
+            print(line)
+            ok = True
+        else:
+            try:
+                tg.send_message(line)
+                ok = True
+                time.sleep(gap)
+            except TelegramError as exc:
+                log.error("telegram failed: %s", exc)
+        if ok:
+            # next jump for this name is measured from here, not from the old low
+            state.setdefault("pop", {})[pop.symbol] = {"ref": pop.price, "ts": now.isoformat()}
+        log_alert(cfg, pop, line, ok)
         sent += 1
 
     sent += digest_sent

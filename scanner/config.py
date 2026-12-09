@@ -80,6 +80,11 @@ MOVERS_DEFAULTS: dict = {
     "send_gap_seconds": 1.0,        # pacing between sends to the same chat
     "volume_requires_up": True,         # a volume spike on a falling name is not an alert
 
+    # --- jump off the rolling low ("قفزة") --------------------------------
+    "pop_enabled": True,                # a name that went quiet and then jumped
+    "pop_pct": 5.0,                     # price >= 1.05 x the rolling low / last pop price
+    "pop_window_minutes": 30,           # how far back the low is taken from
+
     # --- polling ---------------------------------------------------------
     "provider": "alpaca",               # alpaca (live) | webull | fixture
     "sessions": [                       # ET wall clock, trading days only
