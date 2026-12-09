@@ -326,8 +326,9 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
                     log_alert(cfg, plan, card, True)
             except Exception as exc:  # a card is context, never a reason to fail the pass
                 log.warning("plan card unavailable (%s)", exc)
-        log.info("digest: %d symbols already past %.1f%% sent as one message (ok=%s)",
-                 len(baseline), cfg["move_pct"], ok_sent)
+        if send_digest:
+            log.info("digest: %d symbols already past %.1f%% sent as one message (ok=%s)",
+                     len(baseline), cfg["move_pct"], ok_sent)
     elif cfg.get("warmup_quiet") and not state.get("warmed") and rows:
         # Everything already past the threshold at startup is old news, not a
         # move we watched happen. Record it so only new crossings alert.
@@ -429,6 +430,10 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
         if spike is not None:
             record_alert(state, "vol", symbol, spike.multiple, now)
         log_alert(cfg, mover or spike, line, ok)
+        # Save as soon as a message is out. The loop retries a pass that raises,
+        # and a state file that was only written at the end of the pass would
+        # make the retry send the same alert twice (it did, for XHG).
+        save_state(cfg, state)
         sent += 1
 
     for pop in pops:
@@ -452,6 +457,7 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
             # next jump for this name is measured from here, not from the old low
             state.setdefault("pop", {})[pop.symbol] = {"ref": pop.price, "ts": now.isoformat()}
         log_alert(cfg, pop, line, ok)
+        save_state(cfg, state)
         sent += 1
 
     sent += digest_sent

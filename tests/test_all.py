@@ -14,6 +14,7 @@ sys.path.insert(0, ROOT)
 from scanner import card, indicators as ind, market_calendar as cal, movers, strategy
 from scanner.config import load, load_movers
 from scanner.movers_runner import Universe, last_closed_bar, run_pass
+import scanner.movers_runner as mr
 from scanner.providers.base import split_sessions
 from scanner.providers.fixture import FixtureProvider
 from scanner.providers.webull import parse_bars_payload
@@ -442,6 +443,34 @@ def test_followups():
            f"the fresh cross starts a new sequence ({entry})")
 
         ok(run(4.9, 8) == 0, "chop just under the entry line stays quiet")
+
+    # a pass that raises is retried, so state has to reach disk per alert,
+    # otherwise the retry sends the same message twice (XHG got one twice today)
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg5 = load_movers(os.path.join(ROOT, "config.movers.fixture.json"))
+        cfg5["state_dir"] = tmp
+        cfg5["warmup_quiet"] = False
+        cfg5["baseline_digest"] = False
+        cfg5["enable_volume_alerts"] = False
+        cfg5["send_gap_seconds"] = 0
+        with open(os.path.join(ROOT, "fixtures", "snapshots_demo.json"), encoding="utf-8") as fh:
+            data = json.load(fh)
+        for i, row in enumerate(data["snapshots"]):
+            pre = float(row["pre_close"])
+            row["price"] = f"{pre * (1 + (6 + i) / 100):.4f}"
+            row["turnover"] = "5000000"
+        path5 = os.path.join(tmp, "burst5.json")
+        with open(path5, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        calls = []
+        real_save = mr.save_state
+        mr.save_state = lambda c, s: (calls.append(1), real_save(c, s))
+        try:
+            n = run_pass(cfg5, FixtureProvider(path5), None, Universe(cfg5), dry_run=True,
+                         now=datetime(2026, 12, 9, 11, 45, tzinfo=NY))
+        finally:
+            mr.save_state = real_save
+        ok(len(calls) >= max(1, n), f"state is saved as each alert goes out ({len(calls)} saves for {n} alerts)")
 
     # a burst of many crossings is paced, strongest first, and the rest wait
     with tempfile.TemporaryDirectory() as tmp:
