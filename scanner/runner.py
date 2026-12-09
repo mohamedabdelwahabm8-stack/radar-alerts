@@ -45,7 +45,13 @@ def build_provider(cfg: dict, replay: str | None = None):
             cfg.get("webull_endpoint") or None,
         )
     if name == "alpaca":
-        return AlpacaProvider(cfg["alpaca_key_id"], cfg["alpaca_secret"])
+        return AlpacaProvider(
+            cfg["alpaca_key_id"], cfg["alpaca_secret"],
+            prev_close_feed=cfg.get("prev_close_feed", "delayed_sip"),
+            spread_max_pct=float(cfg.get("spread_max_pct", 3.0)),
+            max_last_trade_age_minutes=float(cfg.get("max_last_trade_age_minutes", 10.0)),
+            stale_prev_close_max_days=int(cfg.get("stale_prev_close_max_days", 4)),
+        )
     raise ProviderError(f"unknown provider {name}")
 
 

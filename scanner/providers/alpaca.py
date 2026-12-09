@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import time as _time
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import requests
 
 from .base import ProviderError, normalize_bars
-from ..movers import parse_snapshot_rows
+from ..movers import parse_snapshot_rows, parse_ts
+
+NY = ZoneInfo("America/New_York")
 
 DATA = "https://data.alpaca.markets"
 
@@ -21,10 +24,23 @@ class AlpacaProvider:
     name = "alpaca"
     supports_minute_bars = False   # recent bars are not served on the free plan
 
-    def __init__(self, key_id: str, secret: str, feed: str = "iex"):
+    def __init__(self, key_id: str, secret: str, feed: str = "iex",
+                 prev_close_feed: str = "delayed_sip", spread_max_pct: float = 3.0,
+                 max_last_trade_age_minutes: float = 10.0,
+                 stale_prev_close_max_days: int = 4):
         if not key_id or not secret:
             raise ProviderError("Alpaca key id / secret missing")
         self.feed = feed
+        # The previous close has to come from the consolidated tape. IEX's own
+        # prevDailyBar is the last day IEX saw a trade, which for a thin name can
+        # be days old (XHG: 108 shares on Dec 2, so every later day showed the
+        # Dec 2 close as "yesterday" and the percentage was nonsense).
+        self.prev_close_feed = prev_close_feed
+        self.spread_max_pct = float(spread_max_pct)
+        self.max_last_trade_age_minutes = float(max_last_trade_age_minutes)
+        self.stale_prev_close_max_days = int(stale_prev_close_max_days)
+        self.dropped_stale_prev_close = 0   # symbols skipped for want of a fresh close
+        self.priced_from_consolidated = 0   # symbols whose mark came from the delayed tape
         # consolidated (all-exchange) volume per symbol, taken from the screener.
         # Snapshot volume is IEX only, so this is what the liquidity figures use.
         self.consolidated_volume: dict[str, float] = {}
@@ -81,9 +97,95 @@ class AlpacaProvider:
         body = self._get("/v1beta1/screener/stocks/most-actives", {"top": min(size, 100), "by": "volume"})
         return [row["symbol"].upper() for row in body.get("most_actives", [])][:size]
 
-    def snapshot_rows(self, symbols: list[str], batch: int = 100, feed: str | None = None) -> list[dict]:
+    def _consolidated_snapshots(self, syms: list[str], batch: int, now: datetime) -> dict:
+        """Delayed consolidated snapshots, used only for the previous close."""
+        out: dict = {}
+        if not self.prev_close_feed:
+            return out
+        for i in range(0, len(syms), batch):
+            try:
+                body = self._get(
+                    "/v2/stocks/snapshots",
+                    {"symbols": ",".join(syms[i:i + batch]), "feed": self.prev_close_feed},
+                )
+            except ProviderError:
+                continue  # a missing previous close drops the name, never guesses one
+            if isinstance(body, dict):
+                out.update({str(k).upper(): v for k, v in body.items() if isinstance(v, dict)})
+        return out
+
+    def _fresh_prev_bar(self, prev_t: datetime | None, now: datetime) -> bool:
+        """True when prev_t is the last session before today, not an old one."""
+        if prev_t is None:
+            return False
+        today = now.astimezone(NY).date()
+        day = prev_t.astimezone(NY).date()
+        return day < today and (today - day).days <= self.stale_prev_close_max_days
+
+    def _apply_consolidated(self, row: dict, snap: dict | None, now: datetime) -> dict:
+        """Set the previous close and pick a mark that can be trusted.
+
+        Previous close always comes from the consolidated tape, and a close that
+        is not the last session before today is rejected (the symbol is dropped
+        by the caller) rather than used as a denominator.
+        The mark is the IEX last trade, except when the IEX quote is too wide to
+        be a real price or the IEX print is stale; then the last consolidated
+        print is used and the row is flagged delayed so the message says so.
+        """
+        snap = snap or {}
+        prev = snap.get("prevDailyBar") or {}
+        prev_close = float(prev.get("c") or 0.0)
+        prev_t = parse_ts(prev.get("t"))
+        if prev_close > 0 and self._fresh_prev_bar(prev_t, now):
+            row["prev_close"] = prev_close
+            row["prev_close_src"] = "consolidated"
+            row["prev_close_date"] = prev_t.astimezone(NY).date().isoformat()
+        else:
+            row["prev_close"] = None
+            row["prev_close_src"] = "stale"
+            row["prev_close_date"] = prev_t.astimezone(NY).date().isoformat() if prev_t else None
+
+        cons_trade = snap.get("latestTrade") or {}
+        cons_price = float(cons_trade.get("p") or 0.0)
+        cons_ts = parse_ts(cons_trade.get("t"))
+        row["consolidated_price"] = cons_price or None
+        row["consolidated_ts"] = cons_ts.isoformat() if cons_ts else None
+
+        bid, ask = row.get("bid"), row.get("ask")
+        spread = None
+        if bid and ask and ask > bid:
+            spread = (ask - bid) / ((ask + bid) / 2.0) * 100.0
+        row["spread_pct"] = round(spread, 2) if spread is not None else None
+
+        last_t = parse_ts(row.get("last_trade_ts"))
+        age = (now - last_t).total_seconds() / 60.0 if last_t else None
+        row["last_trade_age_minutes"] = round(age, 1) if age is not None else None
+        iex_price = float(row.get("last_trade_price") or 0.0) or float(row.get("price") or 0.0)
+
+        wide = spread is not None and spread > self.spread_max_pct
+        stale = age is None or age > self.max_last_trade_age_minutes
+        if cons_price > 0 and (wide or stale or iex_price <= 0):
+            row["price"] = cons_price
+            row["price_src"] = "consolidated"
+            row["ts"] = cons_trade.get("t")
+            row["delayed"] = True
+            row["delay_minutes"] = (
+                max(0, int(round((now - cons_ts).total_seconds() / 60.0))) if cons_ts else None
+            )
+            self.priced_from_consolidated += 1
+        else:
+            row["price"] = iex_price or cons_price
+            row["price_src"] = "iex"
+            row["delayed"] = False
+            row["delay_minutes"] = None
+        return row
+
+    def snapshot_rows(self, symbols: list[str], batch: int = 100, feed: str | None = None,
+                      now: datetime | None = None) -> list[dict]:
         rows: list[dict] = []
         syms = [s.upper() for s in symbols]
+        now = now or datetime.now(timezone.utc)
+        consolidated = self._consolidated_snapshots(syms, batch, now)
         for i in range(0, len(syms), batch):
             body = self._get(
                 "/v2/stocks/snapshots",
@@ -91,12 +193,17 @@ class AlpacaProvider:
             )
             for row in parse_snapshot_rows(body):
                 symbol = row["symbol"]
-                consolidated = self.consolidated_volume.get(symbol)
+                self._apply_consolidated(row, consolidated.get(symbol), now)
+                if row.get("prev_close_src") != "consolidated":
+                    # no fresh previous close means no honest percentage: drop it
+                    self.dropped_stale_prev_close += 1
+                    continue
+                consolidated_volume = self.consolidated_volume.get(symbol)
                 price = row.get("price") or 0.0
                 row["dollar_volume_feed"] = row.get("dollar_volume") or 0.0
-                if consolidated:
-                    row["volume_consolidated"] = consolidated
-                    row["dollar_volume"] = consolidated * price
+                if consolidated_volume:
+                    row["volume_consolidated"] = consolidated_volume
+                    row["dollar_volume"] = consolidated_volume * price
                 rows.extend([row])
         return rows
 

@@ -5,7 +5,7 @@ import json
 import os
 import sys
 import tempfile
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -751,28 +751,61 @@ def test_alpaca_provider():
     }
     trades_body = {"most_actives": [{"symbol": "MOBX", "volume": 107554439, "trade_count": 359548},
                                     {"symbol": "FFAI", "volume": 225934603, "trade_count": 170739}]}
-    snap_body = {
+    # IEX snapshots: real-time marks. AUID is the normal case, WIDE has a
+    # 20%-wide quote, OLD is a name IEX has barely traded for a week.
+    iex_snap = {
         "AUID": {
-            "latestTrade": {"p": 0.5, "t": "2026-12-09T16:13:59Z"},
-            "dailyBar": {"c": 0.5, "v": 434315, "vw": 0.56, "o": 0.54, "h": 0.62, "l": 0.49},
-            "prevDailyBar": {"c": 0.3949, "v": 3348099, "vw": 0.52, "o": 0.41, "h": 0.65, "l": 0.37},
-        }
+            "latestTrade": {"p": 0.50, "t": "2026-12-09T16:14:00Z"},
+            "latestQuote": {"bp": 0.495, "ap": 0.505, "t": "2026-12-09T16:14:01Z"},
+            "dailyBar": {"c": 0.50, "v": 434315, "vw": 0.56, "o": 0.54, "h": 0.62, "l": 0.49},
+            "prevDailyBar": {"c": 0.3949, "t": "2026-12-02T05:00:00Z"},
+        },
+        "WIDE": {
+            "latestTrade": {"p": 5.88, "t": "2026-12-09T16:13:00Z"},
+            "latestQuote": {"bp": 4.91, "ap": 6.00, "t": "2026-12-09T16:14:01Z"},
+            "dailyBar": {"c": 5.88, "v": 22456, "vw": 4.64, "o": 4.04, "h": 6.02, "l": 3.29},
+            "prevDailyBar": {"c": 3.335, "t": "2026-12-02T05:00:00Z"},
+        },
+        "OLD": {
+            "latestTrade": {"p": 1.10, "t": "2026-12-09T16:14:00Z"},
+            "latestQuote": {"bp": 1.09, "ap": 1.11, "t": "2026-12-09T16:14:01Z"},
+            "dailyBar": {"c": 1.10, "v": 5000, "vw": 1.10, "o": 1.1, "h": 1.1, "l": 1.1},
+            "prevDailyBar": {"c": 1.00, "t": "2026-12-02T05:00:00Z"},
+        },
+    }
+    # consolidated tape (15 minutes behind): the honest previous close, plus the
+    # last consolidated print used when the IEX quote is too wide to trust.
+    cons_snap = {
+        "AUID": {
+            "latestTrade": {"p": 0.49, "t": "2026-12-09T16:00:00Z"},
+            "prevDailyBar": {"c": 0.40, "t": "2026-12-08T05:00:00Z"},
+        },
+        "WIDE": {
+            "latestTrade": {"p": 4.79, "t": "2026-12-09T16:00:00Z"},
+            "prevDailyBar": {"c": 3.21, "t": "2026-12-08T05:00:00Z"},
+        },
+        "OLD": {
+            "latestTrade": {"p": 1.10, "t": "2026-12-09T16:00:00Z"},
+            # no session close for a week: there is no honest denominator
+            "prevDailyBar": {"c": 1.00, "t": "2026-12-02T05:00:00Z"},
+        },
     }
     session = _Session({
         "/v1beta1/screener/stocks/most-actives": universe_body,
-        "/v2/stocks/snapshots": snap_body,
+        "/v2/stocks/snapshots": iex_snap,
         "/v2/stocks/bars": {"bars": {"AUID": [{"t": "2026-12-09T15:00:00Z", "o": 1, "h": 1, "l": 1, "c": 1, "v": 10}]}},
     })
     p = AlpacaProvider("key", "secret")
     p.s = session
-    # the trades call returns a different body, so route it by parameter
+
     def get(url, params=None, timeout=None):
         path = url.split("data.alpaca.markets")[-1]
         session.calls.append((path, params))
         if path.startswith("/v1beta1/screener/stocks/most-actives"):
             return _Resp(trades_body if (params or {}).get("by") == "trades" else universe_body)
         if path.startswith("/v2/stocks/snapshots"):
-            return _Resp(snap_body)
+            feed = (params or {}).get("feed")
+            return _Resp(cons_snap if feed and feed != "iex" else iex_snap)
         return _Resp({"bars": {"AUID": [{"t": "2026-12-09T15:00:00Z", "o": 1, "h": 1, "l": 1, "c": 1, "v": 10},
                                          {"t": "2026-12-09T15:05:00Z", "o": 1, "h": 1, "l": 1, "c": 1, "v": 20}]}})
     session.get = get
@@ -781,12 +814,48 @@ def test_alpaca_provider():
     ok(symbols == ["FFAI", "AUID", "SOXL", "MOBX"], f"universe merges volume and trades ({symbols})")
     ok(p.consolidated_volume["FFAI"] == 225934603, "consolidated volume captured from the screener")
 
-    rows = p.snapshot_rows(["AUID"])
-    ok(len(rows) == 1, "snapshot parsed")
-    row = rows[0]
-    ok(abs(row["dollar_volume"] - 167374976 * 0.5) < 1, "liquidity uses consolidated volume x price")
+    now = datetime(2026, 12, 9, 16, 15, tzinfo=timezone.utc)
+    rows = p.snapshot_rows(["AUID", "WIDE", "OLD"], now=now)
+    ok(len(rows) == 2, f"snapshots parsed, stale-close name dropped ({len(rows)})")
+    ok(p.dropped_stale_prev_close == 1, "a name with no fresh consolidated close is dropped")
+    by_symbol = {r["symbol"]: r for r in rows}
+
+    row = by_symbol["AUID"]
+    ok(abs(row["dollar_volume"] - 167374976 * 0.50) < 1, "liquidity uses consolidated volume x price")
     ok(row["dollar_volume_feed"] < row["dollar_volume"], "IEX-only turnover kept separately")
-    ok(abs(movers.pct_change(row) - 26.6) < 1, f"move computed off the previous close ({movers.pct_change(row):.2f})")
+    ok(row["prev_close_src"] == "consolidated" and abs(row["prev_close"] - 0.40) < 1e-9,
+       "previous close comes from the consolidated tape, not the stale IEX bar")
+    ok(abs(movers.pct_change(row) - 25.0) < 0.05,
+       f"move computed off the consolidated close ({movers.pct_change(row):.2f}%)")
+    ok(row["price_src"] == "iex" and row["delayed"] is False, "a tight quote keeps the real-time IEX mark")
+
+    wide = by_symbol["WIDE"]
+    ok(wide["spread_pct"] > 3, f"wide spread detected ({wide['spread_pct']}%)")
+    ok(wide["price_src"] == "consolidated" and wide["delayed"] is True,
+       "a 20%-wide quote hands the mark to the consolidated tape")
+    ok(abs(wide["price"] - 4.79) < 1e-9, f"price line uses the consolidated print ({wide['price']})")
+    ok(abs(movers.pct_change(wide) - 49.2) < 0.05,
+       f"and its percentage uses the consolidated close ({movers.pct_change(wide):.2f}%)")
+    ok(wide["delay_minutes"] == 15, f"delay in minutes carried on the row ({wide['delay_minutes']})")
+
+    late = p.snapshot_rows(["AUID"], now=datetime(2026, 12, 9, 17, 30, tzinfo=timezone.utc))[0]
+    ok(late["price_src"] == "consolidated" and late["delayed"] is True,
+       "a stale IEX print also hands the mark to the tape")
+
+    digest = movers.format_digest(
+        [movers.Mover("WIDE", 49.2, 4.79, 3.21, 72_900_000, datetime(2026, 12, 9, 12, 0, tzinfo=NY),
+                      price_src="consolidated", delayed=True, delay_minutes=15)],
+        datetime(2026, 12, 9, 12, 0, tzinfo=NY), {}, cap=25)
+    ok("مجمعة متأخرة ~15" in digest, "digest says the tape is behind")
+    alert = movers.format_alert(
+        mover=movers.Mover("WIDE", 49.2, 4.79, 3.21, 72_900_000, datetime(2026, 12, 9, 12, 0, tzinfo=NY),
+                           price_src="consolidated", delayed=True, delay_minutes=15),
+        cfg={"move_pct": 5, "show_liquidity": True})
+    ok("سعر مجمع متأخر ~15" in alert, "alert says the price is a delayed consolidated print")
+    live_alert = movers.format_alert(
+        mover=movers.Mover("AUID", 25.0, 0.50, 0.40, 5_000_000, datetime(2026, 12, 9, 12, 0, tzinfo=NY)),
+        cfg={"move_pct": 5, "show_liquidity": True})
+    ok("متأخر" not in live_alert, "a live mark carries no delay note")
 
     bars = p.fetch_bars(["AUID"], count=1)
     ok(len(bars["AUID"]) == 1, "fetch_bars honours count")

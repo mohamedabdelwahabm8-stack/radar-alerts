@@ -31,7 +31,13 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     cfg = load_movers(args.config)
-    prov = AlpacaProvider(cfg["alpaca_key_id"], cfg["alpaca_secret"])
+    prov = AlpacaProvider(
+        cfg["alpaca_key_id"], cfg["alpaca_secret"],
+        prev_close_feed=cfg.get("prev_close_feed", "delayed_sip"),
+        spread_max_pct=float(cfg.get("spread_max_pct", 3.0)),
+        max_last_trade_age_minutes=float(cfg.get("max_last_trade_age_minutes", 10.0)),
+        stale_prev_close_max_days=int(cfg.get("stale_prev_close_max_days", 4)),
+    )
     now = datetime.now(NY)
 
     if args.symbol:

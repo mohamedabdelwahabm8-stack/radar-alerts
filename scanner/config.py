@@ -104,6 +104,10 @@ MOVERS_DEFAULTS: dict = {
     "universe_size": 300,
     "universe_refresh_minutes": 15,
     "snapshot_batch": 100,              # symbols per snapshot request
+    "prev_close_feed": "delayed_sip",   # previous close comes from the consolidated tape
+    "spread_max_pct": 3.0,              # a wider IEX spread is not a usable price
+    "max_last_trade_age_minutes": 10.0, # an older IEX print hands the mark to the tape
+    "stale_prev_close_max_days": 4,     # a close that is not the last session is rejected
     "symbols": [],                      # extra symbols always watched
     "telegram_chat_id": "",
     "state_dir": "state",

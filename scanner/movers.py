@@ -22,6 +22,11 @@ class Mover:
     prev_close: float | None
     dollar_volume: float
     at: datetime
+    # where the mark and the previous close came from, so a delayed number is
+    # never presented as a live one
+    price_src: str = "iex"
+    delayed: bool = False
+    delay_minutes: int | None = None
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -90,6 +95,8 @@ def parse_snapshot_rows(body) -> list[dict]:
             prev_close = _num(prev.get("c"))
             volume = _num(daily.get("v"), 0.0)
             vw = _num(daily.get("vw")) or price
+            trade = snap.get("latestTrade") or {}
+            quote = snap.get("latestQuote") or {}
             rows.append(
                 {
                     "symbol": str(symbol).upper(),
@@ -98,7 +105,11 @@ def parse_snapshot_rows(body) -> list[dict]:
                     "change_ratio": None,
                     "volume": volume,
                     "dollar_volume": (volume or 0.0) * (vw or 0.0),
-                    "ts": (snap.get("latestTrade") or {}).get("t") or daily.get("t"),
+                    "ts": trade.get("t") or daily.get("t"),
+                    "last_trade_price": _num(trade.get("p")),
+                    "last_trade_ts": trade.get("t"),
+                    "bid": _num(quote.get("bp")),
+                    "ask": _num(quote.get("ap")),
                 }
             )
         return rows
@@ -180,6 +191,9 @@ def find_movers(rows: list[dict], cfg: dict, now: datetime | None = None) -> lis
                 prev_close=row.get("prev_close"),
                 dollar_volume=dollar,
                 at=at,
+                price_src=row.get("price_src") or "iex",
+                delayed=bool(row.get("delayed")),
+                delay_minutes=row.get("delay_minutes"),
             )
         )
     out.sort(key=lambda m: -abs(m.pct))
@@ -216,6 +230,10 @@ def format_digest(movers: list["Mover"], now: datetime | None = None,
         f"🔢 العدد | {len(ordered)}",
         f"⏰ الوقت | {stamp.strftime('%H:%M') if stamp else '--:--'}",
     ]
+    delays = [m.delay_minutes for m in shown if m.delayed and m.delay_minutes]
+    if delays:
+        # the tape behind these numbers is behind: say so instead of implying live
+        lines.append(f"⏱ البيانات | مجمعة متأخرة ~{max(delays)} دقيقة")
     if shown:
         lines.append("")
         for i, mover in enumerate(shown):
@@ -401,6 +419,9 @@ def format_alert(mover: Mover | None = None, spike: VolumeSpike | None = None,
 
     if followup:
         lines.append(f"🔂 متابعة رقم {followup}")
+
+    if mover is not None and mover.delayed and mover.delay_minutes:
+        lines.append(f"⏱ البيانات | سعر مجمع متأخر ~{mover.delay_minutes} دقيقة")
 
     lines.append(f"⏰ الوقت | {at.astimezone(NY).strftime('%H:%M:%S')}")
     return "\n".join(lines)

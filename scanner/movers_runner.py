@@ -55,7 +55,13 @@ def build_provider(cfg: dict):
             cfg.get("webull_endpoint") or None,
         )
     if name == "alpaca":
-        return AlpacaProvider(cfg["alpaca_key_id"], cfg["alpaca_secret"])
+        return AlpacaProvider(
+            cfg["alpaca_key_id"], cfg["alpaca_secret"],
+            prev_close_feed=cfg.get("prev_close_feed", "delayed_sip"),
+            spread_max_pct=float(cfg.get("spread_max_pct", 3.0)),
+            max_last_trade_age_minutes=float(cfg.get("max_last_trade_age_minutes", 10.0)),
+            stale_prev_close_max_days=int(cfg.get("stale_prev_close_max_days", 4)),
+        )
     if name == "fixture":
         return FixtureProvider(cfg["fixture_path"])
     raise ProviderError(f"unknown provider {name}")
@@ -89,6 +95,14 @@ def log_alert(cfg: dict, mover, line: str, sent: bool) -> None:
     os.makedirs(cfg["state_dir"], exist_ok=True)
     with open(os.path.join(cfg["state_dir"], "movers.jsonl"), "a", encoding="utf-8") as fh:
         fh.write(json.dumps({**mover.to_dict(), "line": line, "sent": sent}, ensure_ascii=False) + "\n")
+
+
+def log_message(cfg: dict, kind: str, text: str, sent: bool, **extra) -> None:
+    """Keep the exact text of a non-alert message (the digest) in the audit log."""
+    os.makedirs(cfg["state_dir"], exist_ok=True)
+    with open(os.path.join(cfg["state_dir"], "movers.jsonl"), "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"kind": kind, "text": text, "sent": sent, **extra},
+                            ensure_ascii=False) + "\n")
 
 
 # ------------------------------------------------------------------- pass ---
@@ -166,10 +180,19 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
     pct_by: dict[str, float | None] = {}
 
     if cfg["enable_move_alerts"] or cfg["enable_volume_alerts"]:
+        dropped_before = getattr(provider, "dropped_stale_prev_close", 0)
+        delayed_before = getattr(provider, "priced_from_consolidated", 0)
         try:
             rows = provider.snapshot_rows(symbols, batch=cfg["snapshot_batch"], feed=feed)
         except TypeError:  # a provider without a feed switch
             rows = provider.snapshot_rows(symbols, batch=cfg["snapshot_batch"])
+        dropped_now = getattr(provider, "dropped_stale_prev_close", 0) - dropped_before
+        if dropped_now:
+            log.info("dropped %d symbols with no fresh consolidated previous close", dropped_now)
+        delayed_now = getattr(provider, "priced_from_consolidated", 0) - delayed_before
+        if delayed_now:
+            log.info("%d marks taken from the delayed consolidated tape (wide or stale IEX quote)",
+                     delayed_now)
         # every poll feeds the local 1-minute / 5-minute series (volbuild)
         volbuild.observe(state, rows, now)
         pct_by = {row["symbol"]: pct_change(row) for row in rows}
@@ -256,6 +279,8 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
                          level=move_step(mover.pct, cfg))
         state["warmed"] = True
         digest_sent = 1 if ok_sent else 0
+        log_message(cfg, "digest", text, ok_sent, count=len(baseline),
+                    delayed=sum(1 for m in baseline if m.delayed))
         if cfg.get("plan_card", True) and baseline:
             try:
                 # the strongest few, because the biggest runner of the day is

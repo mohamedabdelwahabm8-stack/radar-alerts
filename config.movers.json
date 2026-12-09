@@ -29,5 +29,9 @@
     10.0,
     15.0,
     25.0
-  ]
+  ],
+  "prev_close_feed": "delayed_sip",
+  "spread_max_pct": 3.0,
+  "max_last_trade_age_minutes": 10.0,
+  "stale_prev_close_max_days": 4
 }
