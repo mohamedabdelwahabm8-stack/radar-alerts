@@ -11,6 +11,9 @@ on:
     - cron: "0 8 * * 1-5"
     - cron: "40 13 * * 1-5"
     - cron: "20 19 * * 1-5"
+  push:
+    branches: [main]
+    paths-ignore: ["state/**"]      # the state commit must not start a new run
   workflow_dispatch:
     inputs:
       run_minutes:
@@ -45,7 +48,7 @@ jobs:
           APCA_API_SECRET_KEY: ${{ secrets.APCA_API_SECRET_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python -m scanner.movers_runner --config config.movers.json --run-for-minutes ${{ github.event.inputs.run_minutes || '335' }}
+        run: python -m scanner.movers_runner --config config.movers.json --run-for-minutes ${{ github.event.inputs.run_minutes || (github.event_name == 'push' && '10' || '335') }}
 
       - name: Keep the audit log
         if: always()
