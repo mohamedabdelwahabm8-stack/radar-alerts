@@ -573,6 +573,15 @@ def test_plan_card():
     text = planmod.format_plan(plan, cfg)
     lines = text.split("\n")
     ok(lines[0] == "🧭 خطة TEST", f"card header ({lines[0]})")
+    from scanner.movers import fmt_price as fmt_price_test
+    exit_line = [l for l in lines if l.startswith("📤 الخروج |")]
+    ok(len(exit_line) == 1, "the card carries a staged-exit line")
+    ok(fmt_price_test(100.3 * 1.05) in exit_line[0] and fmt_price_test(100.3 * 1.10) in exit_line[0],
+       f"a third out at the first two rungs, priced from the card ({exit_line[0]})")
+    stop_line = [l for l in lines if l.startswith("🛑 إدارة الوقف |")]
+    ok(len(stop_line) == 1 and fmt_price_test(100.3) in stop_line[0],
+       f"the stop moves to the zone top after the first target ({stop_line})")
+    ok("شمعة 5 دقايق" in stop_line[0], "and the 5-minute close rule is stated")
     ok(any(l.startswith("🟦 منطقة الشراء | 99.90$ - 100.30$") for l in lines), "zone line is a range")
     ok(any(l.startswith("🛑 الوقف |") and "خسارة" in l for l in lines), "stop line carries the % risk")
     ok(sum(1 for l in lines if l.startswith("🎯 هدف")) == 4, "four target lines")

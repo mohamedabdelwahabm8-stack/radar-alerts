@@ -220,6 +220,18 @@ def format_plan(plan: Plan, cfg: dict | None = None) -> str:
     for i, (level, rung, note) in enumerate(p.targets, start=1):
         tail = f" | {note}" if note else ""
         lines.append(f"🎯 هدف {i} | {fmt_price(level)} (+{rung:.0f}% من المنطقة){tail}")
+    # staged exit, computed from this card's own numbers
+    if p.targets:
+        t1 = p.targets[0][0]
+        t2 = p.targets[1][0] if len(p.targets) > 1 else None
+        if t2 is not None:
+            lines.append(f"📤 الخروج | ثلث عند {fmt_price(t1)}، ثلث عند {fmt_price(t2)}، والباقي بيلاحق الوقف")
+        else:
+            lines.append(f"📤 الخروج | ثلث عند {fmt_price(t1)}، والباقي بيلاحق الوقف")
+        lines.append(
+            f"🛑 إدارة الوقف | بعد أول هدف انقل الوقف لأعلى المنطقة ({fmt_price(p.base.hi)})، "
+            f"واخرج لو شمعة 5 دقايق قفلت تحت الوقف"
+        )
     if p.vwap:
         lines.append(f"📈 VWAP | {fmt_price(p.vwap)}")
     if p.support:
