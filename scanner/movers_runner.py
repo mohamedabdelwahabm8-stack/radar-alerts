@@ -296,7 +296,10 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
             try:
                 # the strongest few, because the biggest runner of the day is
                 # often too extended to have a base worth planning around
-                ranked = sorted(baseline, key=lambda m: -m.pct)[:5]
+                # Look past the first few: the biggest movers of the day are
+                # exactly the ones too extended to have a base, so the card has
+                # to be allowed to come from further down the list.
+                ranked = sorted(baseline, key=lambda m: -m.pct)[:int(cfg.get("plan_candidates", 25))]
                 syms = [m.symbol for m in ranked]
                 try:
                     bars = provider.fetch_bars(syms, count=cfg["bars_count"] * 2, feed=feed)

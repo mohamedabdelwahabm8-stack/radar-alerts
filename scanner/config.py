@@ -86,7 +86,8 @@ MOVERS_DEFAULTS: dict = {
     "pop_window_minutes": 30,           # how far back the low is taken from
 
     # --- plan card -------------------------------------------------------
-    "plan_card": True,                  # one plan card per block, for the strongest name
+    "plan_card": True,
+    "plan_candidates": 25,          # how far down the movers list the plan card may look                  # one plan card per block, for the strongest name
     "plan_stop_min_pct": 5.0,           # stop distance band under the zone top
     "plan_stop_max_pct": 8.0,
     "plan_rungs": [5.0, 10.0, 15.0, 25.0],
