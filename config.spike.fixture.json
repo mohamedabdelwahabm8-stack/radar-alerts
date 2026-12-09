@@ -1,0 +1,7 @@
+{
+  "provider": "fixture",
+  "fixture_path": "fixtures/spike_demo.json",
+  "telegram_chat_id": "",
+  "state_dir": "state-spike",
+  "show_liquidity": true
+}

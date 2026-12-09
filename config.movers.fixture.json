@@ -1,0 +1,8 @@
+{
+  "provider": "fixture",
+  "fixture_path": "fixtures/snapshots_demo.json",
+  "telegram_chat_id": "",
+  "state_dir": "state-demo",
+  "direction": "up",
+  "show_liquidity": true
+}

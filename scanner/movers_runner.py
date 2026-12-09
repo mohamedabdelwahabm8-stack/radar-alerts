@@ -1,0 +1,359 @@
+"""5% mover alert bot.
+
+    python3 -m scanner.movers_runner --config config.movers.json
+    python3 -m scanner.movers_runner --config config.movers.json --once --dry-run
+
+Polls batched snapshots during US hours (one request per 100 symbols), sends one
+line per symbol that crosses the threshold, and stays quiet after that until the
+next session.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import sys
+import time
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from . import market_calendar as cal
+from . import volbuild
+from .config import load_movers
+from .movers import (
+    find_movers,
+    pct_change,
+    find_volume_spikes,
+    format_alert,
+    new_state,
+    record_alert,
+    should_alert,
+)
+from .providers import AlpacaProvider, FixtureProvider
+from .providers.base import ProviderError
+from .telegram import Telegram, TelegramError
+
+NY = ZoneInfo("America/New_York")
+log = logging.getLogger("movers")
+
+
+def build_provider(cfg: dict):
+    name = cfg["provider"]
+    if name == "webull":
+        from .providers.webull import WebullProvider
+
+        return WebullProvider(
+            cfg["webull_app_key"],
+            cfg["webull_app_secret"],
+            cfg.get("webull_region") or "us",
+            cfg.get("webull_endpoint") or None,
+        )
+    if name == "alpaca":
+        return AlpacaProvider(cfg["alpaca_key_id"], cfg["alpaca_secret"])
+    if name == "fixture":
+        return FixtureProvider(cfg["fixture_path"])
+    raise ProviderError(f"unknown provider {name}")
+
+
+# ------------------------------------------------------------------ state ---
+def state_path(cfg: dict) -> str:
+    os.makedirs(cfg["state_dir"], exist_ok=True)
+    return os.path.join(cfg["state_dir"], "movers.json")
+
+
+def load_state(cfg: dict, today: str) -> dict:
+    path = state_path(cfg)
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            state = json.load(fh)
+        if state.get("date") == today:
+            return state
+    return new_state(today)
+
+
+def save_state(cfg: dict, state: dict) -> None:
+    path = state_path(cfg)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def log_alert(cfg: dict, mover, line: str, sent: bool) -> None:
+    os.makedirs(cfg["state_dir"], exist_ok=True)
+    with open(os.path.join(cfg["state_dir"], "movers.jsonl"), "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({**mover.to_dict(), "line": line, "sent": sent}, ensure_ascii=False) + "\n")
+
+
+# ------------------------------------------------------------------- pass ---
+class Universe:
+    """Cached symbol list, refreshed every universe_refresh_minutes."""
+
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.symbols: list[str] = []
+        self.built_at: datetime | None = None
+
+    def get(self, provider) -> list[str]:
+        now = datetime.now(NY)
+        fresh = self.built_at and (now - self.built_at) < timedelta(minutes=self.cfg["universe_refresh_minutes"])
+        if fresh and self.symbols:
+            return self.symbols
+        try:
+            base = provider.movers_universe(self.cfg["universe_size"])
+            self.symbols = list(dict.fromkeys([s.upper() for s in self.cfg.get("symbols") or []] + base))
+            self.built_at = now
+            log.info("universe refreshed: %d symbols", len(self.symbols))
+        except ProviderError as exc:
+            log.warning("universe refresh failed (%s), keeping %d symbols", exc, len(self.symbols))
+        return self.symbols
+
+
+def last_closed_bar(now: datetime) -> datetime:
+    """Start time of the most recent completed 5-minute bar (NY clock)."""
+    local = now.astimezone(NY)
+    return local.replace(minute=local.minute - local.minute % 5, second=0, microsecond=0)
+
+
+def bar_direction(bars: list[dict], now: datetime) -> float | None:
+    """Percent move of the last bar's close against the previous session's close.
+
+    Used only when the symbol has no snapshot row (so no previous close of its
+    own): the volume rule still needs to know whether the name is up or down.
+    """
+    from .providers.base import split_sessions
+
+    sessions = split_sessions(bars, now)
+    if len(sessions) < 2 or not sessions[-1]:
+        return None
+    today_close = sessions[-1][-1]["c"]
+    prev_close = sessions[-2][-1]["c"]
+    if not prev_close:
+        return None
+    return (today_close / prev_close - 1.0) * 100.0
+
+
+def feed_for(cfg: dict, now: datetime) -> str | None:
+    """Which feed to poll: real-time inside the regular session, the delayed
+    consolidated feed outside it (the free plan serves no other extended data)."""
+    window = cal.active_window(now, cfg.get("sessions"))
+    if window is None:
+        return None
+    if window == "regular":
+        return cfg.get("feed_regular") or None
+    return cfg.get("feed_extended") or cfg.get("feed_regular") or None
+
+
+def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None) -> int:
+    now = now or datetime.now(NY)
+    today = now.astimezone(NY).date().isoformat()
+    feed = feed_for(cfg, now)
+    state = load_state(cfg, today)
+    symbols = universe.get(provider)
+    if not symbols:
+        log.warning("empty universe, nothing to poll")
+        return 0
+
+    pending: dict[str, dict] = {}
+    rows: list[dict] = []
+    pct_by: dict[str, float | None] = {}
+
+    if cfg["enable_move_alerts"] or cfg["enable_volume_alerts"]:
+        try:
+            rows = provider.snapshot_rows(symbols, batch=cfg["snapshot_batch"], feed=feed)
+        except TypeError:  # a provider without a feed switch
+            rows = provider.snapshot_rows(symbols, batch=cfg["snapshot_batch"])
+        # every poll feeds the local 1-minute / 5-minute series (volbuild)
+        volbuild.observe(state, rows, now)
+        pct_by = {row["symbol"]: pct_change(row) for row in rows}
+        warmup = cfg.get("warmup_quiet") and not state.get("warmed")
+        if cfg["enable_move_alerts"] and not warmup:
+            for mover in find_movers(rows, cfg, now):
+                if should_alert(state, "move", mover.symbol, mover.pct, cfg, "rearm_step_pct"):
+                    pending.setdefault(mover.symbol, {})["mover"] = mover
+
+    # Preload the 5-minute baseline once per session from whatever history the
+    # provider can serve; after that the bars come from the poll stream.
+    if state.get("bars_seeded_date") != today and rows:
+        try:
+            try:
+                seed = provider.fetch_bars(symbols, count=cfg["bars_count"], feed=feed)
+            except TypeError:
+                seed = provider.fetch_bars(symbols, count=cfg["bars_count"])
+            added = volbuild.seed(state, seed, now)
+            log.info("seeded %d historical 5-minute bars", added)
+        except Exception as exc:
+            log.warning("bar seed unavailable (%s); volume alerts need %d minutes of polls",
+                        exc, cfg["spike_lookback"] * 5)
+        state["bars_seeded_date"] = today
+
+    if cfg.get("warmup_quiet") and not state.get("warmed") and rows:
+        # Everything already past the threshold at startup is old news, not a
+        # move we watched happen. Record it so only new crossings alert.
+        baseline = find_movers(rows, cfg, now)
+        for mover in baseline:
+            record_alert(state, "move", mover.symbol, mover.pct, now)
+        state["warmed"] = True
+        log.info("warm-up: %d symbols already past %.1f%% recorded as baseline",
+                 len(baseline), cfg["move_pct"])
+
+    # The volume rule needs a closed 5-minute bar, so it runs once per bar, not
+    # on every poll. Bar batches are the expensive call, so this keeps the
+    # request rate down.
+    boundary = last_closed_bar(now)
+    due = (now - boundary).total_seconds() >= cfg["bar_settle_seconds"]
+    already = state.get("last_bar") == boundary.isoformat()
+    spikes: list = []
+    if cfg["enable_volume_alerts"] and due and not already:
+        if getattr(provider, "supports_minute_bars", True):
+            try:
+                bars_map = provider.fetch_bars(symbols, count=cfg["bars_count"], feed=feed)
+            except TypeError:
+                bars_map = provider.fetch_bars(symbols, count=cfg["bars_count"])
+        else:
+            bars_map = volbuild.bars_map(state, symbols)
+        spikes = find_volume_spikes(bars_map, cfg, now)
+        for spike in spikes:
+            pct = pct_by.get(spike.symbol)
+            if pct is None:
+                pct = bar_direction(bars_map.get(spike.symbol) or [], now)
+            if cfg.get("volume_requires_up") and cfg.get("direction") == "up" and pct is not None and pct < 0:
+                continue  # up-only: a volume spike on a falling name is noise
+            if should_alert(state, "vol", spike.symbol, spike.multiple, cfg, "rearm_step_mult"):
+                pending.setdefault(spike.symbol, {})["spike"] = spike
+        state["last_bar"] = boundary.isoformat()
+
+    dollar_by = {row["symbol"]: row.get("dollar_volume") for row in rows}
+    vols: dict[str, float] = {}
+    if pending:
+        for symbol in pending:
+            value = volbuild.minute_volume(state, symbol)
+            if value is not None:
+                vols[symbol] = value
+        missing = [s for s in pending if s not in vols]
+        if missing and getattr(provider, "supports_minute_bars", True):
+            try:
+                vols.update(provider.minute_volume(missing, now=now))
+            except Exception as exc:  # the 1-minute line is nice to have, not required
+                log.warning("1-minute volume unavailable (%s)", exc)
+
+    sent = 0
+    for symbol, hit in pending.items():
+        mover = hit.get("mover")
+        spike = hit.get("spike")
+        line = format_alert(
+            mover,
+            spike,
+            minute_volume=vols.get(symbol),
+            pct=pct_by.get(symbol),
+            liquidity=dollar_by.get(symbol),
+            cfg=cfg,
+        )
+        ok = False
+        if dry_run or tg is None:
+            print(line)
+        else:
+            try:
+                tg.send_message(line)
+                ok = True
+            except TelegramError as exc:
+                log.error("telegram failed: %s", exc)
+        if mover is not None:
+            record_alert(state, "move", symbol, mover.pct, now)
+        if spike is not None:
+            record_alert(state, "vol", symbol, spike.multiple, now)
+        log_alert(cfg, mover or spike, line, ok)
+        sent += 1
+
+    save_state(cfg, state)
+    log.info("poll %s: %d symbols, %d snapshots, %d spikes, %d alert(s)",
+             now.strftime("%H:%M"), len(symbols), len(rows), len(spikes), sent)
+    return sent
+
+
+def loop(cfg, provider, tg, run_for_minutes: float | None = None) -> None:
+    """Poll until the process is stopped, or until run_for_minutes elapse.
+
+    The deadline exists for hosted runs with a hard job cap (GitHub Actions cuts
+    a job at six hours): the bot stops itself in time to save state and exit
+    cleanly instead of being killed mid-write.
+    """
+    universe = Universe(cfg)
+    deadline = (
+        datetime.now(NY) + timedelta(minutes=run_for_minutes) if run_for_minutes else None
+    )
+    log.info(
+        "mover bot starting | provider=%s | move %.1f%% | volume %.1fx | min liquidity %s",
+        provider.name, cfg["move_pct"], cfg["volume_spike_mult"], cfg["min_dollar_volume"],
+    )
+    while True:
+        now = datetime.now(NY)
+        if deadline and now >= deadline:
+            log.info("run window finished (%s), exiting cleanly", now.strftime("%H:%M"))
+            return
+        if not cal.market_is_open(now, cfg.get("sessions")):
+            nxt = cal.next_open(now)
+            sleep = min(1800, max(30, (nxt - now).total_seconds()))
+            if deadline:
+                sleep = min(sleep, max(5, (deadline - now).total_seconds()))
+            log.info("outside the trading windows; next open %s NY", nxt.strftime("%Y-%m-%d %H:%M"))
+            time.sleep(sleep)
+            continue
+        try:
+            run_pass(cfg, provider, tg, universe)
+        except ProviderError as exc:
+            log.error("provider error: %s", exc)
+            time.sleep(min(300, cfg["poll_seconds"] * 5))
+            continue
+        except Exception as exc:
+            log.exception("pass failed: %s", exc)
+            time.sleep(30)
+            continue
+        nap = cfg["poll_seconds"]
+        if deadline:
+            nap = min(nap, max(1, (deadline - datetime.now(NY)).total_seconds()))
+        time.sleep(nap)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="US stock 5% mover alerts")
+    ap.add_argument("--config", default="config.movers.json")
+    ap.add_argument("--once", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--symbols", help="comma separated extra symbols")
+    ap.add_argument("--move-pct", type=float)
+    ap.add_argument("--min-liquidity", type=float)
+    ap.add_argument("--now", help="freeze now (ISO) for testing")
+    ap.add_argument("--run-for-minutes", type=float, default=None,
+                    help="stop cleanly after this many minutes (hosted job cap)")
+    ap.add_argument("--log-level", default=None)
+    args = ap.parse_args(argv)
+
+    cfg = load_movers(args.config)
+    if args.symbols:
+        cfg["symbols"] = [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
+    if args.move_pct is not None:
+        cfg["move_pct"] = args.move_pct
+    if args.min_liquidity is not None:
+        cfg["min_dollar_volume"] = args.min_liquidity
+    logging.basicConfig(
+        level=getattr(logging, (args.log_level or cfg["log_level"]).upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
+
+    provider = build_provider(cfg)
+    tg = None if args.dry_run else Telegram(cfg["telegram_bot_token"], cfg["telegram_chat_id"])
+
+    if args.once:
+        now = datetime.fromisoformat(args.now) if args.now else None
+        sent = run_pass(cfg, provider, tg, Universe(cfg), dry_run=args.dry_run, now=now)
+        print(f"pass done, {sent} alert(s)")
+        return 0
+
+    loop(cfg, provider, tg, run_for_minutes=args.run_for_minutes)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

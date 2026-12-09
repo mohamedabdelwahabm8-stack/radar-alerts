@@ -1,0 +1,544 @@
+"""Plain-python test suite: python3 tests/test_all.py (no pytest needed)."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+from scanner import card, indicators as ind, market_calendar as cal, movers, strategy
+from scanner.config import load, load_movers
+from scanner.movers_runner import Universe, last_closed_bar, run_pass
+from scanner.providers.base import split_sessions
+from scanner.providers.fixture import FixtureProvider
+from scanner.providers.webull import parse_bars_payload
+from scanner.runner import seconds_to_next_boundary
+from scanner.text import build_caption
+
+NY = ZoneInfo("America/New_York")
+FIXTURE = os.path.join(ROOT, "fixtures", "demo_auid.json")
+CFG = load(None)
+checks = 0
+
+
+def ok(cond, label):
+    global checks
+    checks += 1
+    if not cond:
+        raise AssertionError(label)
+    print(f"  ok  {label}")
+
+
+def first_signal(session, baseline, cfg=CFG, symbol="AUID"):
+    for i in range(cfg["min_session_bars"], len(session) + 1):
+        sig, _ = strategy.evaluate(symbol, session[:i], baseline, cfg)
+        if sig:
+            return sig, session[:i]
+    return None, session
+
+
+# --------------------------------------------------------------- calendar ---
+def test_calendar():
+    print("calendar")
+    h = cal.holidays(2026)
+    for d in [date(2026, 1, 1), date(2026, 1, 19), date(2026, 2, 16), date(2026, 4, 3),
+              date(2026, 5, 25), date(2026, 6, 19), date(2026, 7, 3), date(2026, 9, 7),
+              date(2026, 11, 26), date(2026, 12, 25)]:
+        ok(d in h, f"2026 holiday {d}")
+    RTH = [{"name": "regular", "start": "09:30", "end": "16:00"}]
+    ok(cal.market_is_open(datetime(2026, 12, 9, 11, 0, tzinfo=NY), RTH), "open mid-session")
+    ok(not cal.market_is_open(datetime(2026, 12, 9, 9, 0, tzinfo=NY), RTH), "closed pre-open in the regular-only window")
+    ok(not cal.market_is_open(datetime(2026, 12, 12, 11, 0, tzinfo=NY)), "closed Saturday")
+    ok(not cal.market_is_open(datetime(2026, 12, 25, 11, 0, tzinfo=NY)), "closed Christmas")
+    ok(date(2026, 11, 27) in cal.early_closes(2026), "half day after Thanksgiving")
+    ok(cal.next_open(datetime(2026, 12, 12, 12, 0, tzinfo=NY)).date() == date(2026, 12, 14),
+       "next open skips the weekend")
+
+
+# ------------------------------------------------------------- indicators ---
+def test_indicators():
+    print("indicators")
+    t0 = datetime(2026, 12, 9, 9, 30, tzinfo=NY)
+    bars = [
+        {"t": t0, "o": 1.0, "h": 1.10, "l": 0.90, "c": 1.05, "v": 100},
+        {"t": t0 + timedelta(minutes=5), "o": 1.05, "h": 1.20, "l": 1.00, "c": 1.15, "v": 300},
+        {"t": t0 + timedelta(minutes=10), "o": 1.15, "h": 1.18, "l": 1.10, "c": 1.12, "v": 200},
+    ]
+    vwap = ind.session_vwap(bars)
+    ok(abs(vwap - sum(ind.typical(b) * b["v"] for b in bars) / 600) < 1e-9, "session vwap")
+    ok(abs(vwap - (1.016667 * 100 + 1.116667 * 300 + 1.133333 * 200) / 600) < 1e-4,
+       "vwap uses typical price")
+    ok(ind.atr(bars, 14) > 0, "atr positive")
+    ok(abs(ind.volume_speed(bars) - 40) < 1e-9, "volume speed per minute")
+    ok(abs(ind.liquidity_speed(bars) - (1.18 + 1.10 + 1.12) / 3 * 200 / 5) < 1e-9,
+       "liquidity speed per minute")
+    today = [{"t": t0 + timedelta(minutes=5 * i), "o": 1, "h": 1, "l": 1, "c": 1, "v": 100}
+             for i in range(12)]
+    baseline = [{"t": t0 + timedelta(minutes=5 * i), "o": 1, "h": 1, "l": 1, "c": 1, "v": 50}
+                for i in range(12)]
+    ok(abs(ind.rvol(today, [baseline, baseline]) - 2.0) < 1e-9, "rvol vs same-time baseline")
+    ok(ind.rvol(today, []) is None, "rvol needs a baseline")
+    ok(ind.volume_ratio(bars, 2) == 1.0, "volume ratio of the last bar vs the two before")
+
+
+# --------------------------------------------------------------- sessions ---
+def test_sessions():
+    print("sessions")
+    t0 = datetime(2026, 12, 9, 9, 30, tzinfo=NY)
+    bars = [{"t": t0 + timedelta(minutes=5 * i), "o": 1, "h": 1, "l": 1, "c": 1, "v": 1}
+            for i in range(10)]
+    sessions = split_sessions(bars, t0 + timedelta(minutes=27))
+    ok(len(sessions) == 1 and len(sessions[0]) == 5, "forming bar dropped")
+
+
+# --------------------------------------------------------------- strategy ---
+def test_strategy():
+    print("strategy")
+    p = FixtureProvider(FIXTURE)
+    session, baseline = p.sessions[-1], p.sessions[:-1][-5:]
+    sig, bars = first_signal(session, baseline)
+    ok(sig is not None, "fixture produces a signal")
+    ok(sig.zone_lo <= sig.price <= sig.zone_hi, "price inside the buy zone")
+    ok(sig.stop < sig.zone_lo, "stop below the zone")
+    ok(all(a < b for a, b in zip(sig.targets, sig.targets[1:])), "targets ascending")
+    ok(len(sig.targets) == len(CFG["r_ladder"]), "target ladder length")
+    ok(CFG["min_risk_pct"] - 0.01 <= sig.risk_pct <= CFG["max_risk_pct"], "risk inside bounds")
+    ok(abs(sig.rr - 1.5) < 0.01, "reward/risk is the second rung")
+    ok(sig.grade in ("A+", "A", "B"), "grade set")
+    ok(abs(sig.targets[0] - (sig.entry + (sig.entry - sig.stop))) < 0.002, "T1 is 1R")
+    flat, reason = strategy.evaluate("AUID", session[:10], baseline, CFG)
+    ok(flat is None and reason, f"early bars rejected ({reason})")
+    quiet, reason = strategy.evaluate("AUID", session[:24], baseline, CFG)
+    ok(quiet is None and reason, f"quiet bars rejected ({reason})")
+
+
+# ---------------------------------------------------------- webull parser ---
+def test_webull_parse():
+    print("webull parser")
+    payload = {"result": [{"symbol": "AUID", "result": [
+        {"time": "2026-12-09T16:35:00.000+0000", "open": "0.54", "close": "0.5475",
+         "high": "0.549", "low": "0.5385", "volume": "345374"}]}]}
+    out = parse_bars_payload(payload)
+    ok("AUID" in out and len(out["AUID"]) == 1, "nested result parsed")
+    bar = out["AUID"][0]
+    ok(abs(bar["c"] - 0.5475) < 1e-9 and bar["v"] == 345374, "fields are floats")
+    ok(bar["t"].astimezone(NY).hour == 11, "UTC timestamp converted to 11:35 NY")
+    alt = parse_bars_payload({"data": [{"symbol": "XYZ", "bars": [
+        {"t": 1765291800, "o": 1, "h": 2, "l": 0.5, "c": 1.5, "v": 10}]}]})
+    ok(alt["XYZ"][0]["c"] == 1.5, "alternate shape + epoch seconds parsed")
+
+
+# ------------------------------------------------------- text and the card ---
+def test_text_and_card():
+    print("text + card")
+    p = FixtureProvider(FIXTURE)
+    sig, bars = first_signal(p.sessions[-1], p.sessions[:-1][-5:])
+    caption = build_caption(sig, source_label="Webull OpenAPI")
+    for token in ("AUID", "منطقة شراء", "وقف الخسارة", "الهدف 1", "الهدف 7", "RVOL",
+                  "المصدر: Webull OpenAPI"):
+        ok(token in caption, f"caption contains {token}")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "card.png")
+        card.render_card(sig, bars, path, source_label="Webull OpenAPI")
+        ok(os.path.getsize(path) > 20_000, "card rendered")
+        from PIL import Image
+        with Image.open(path) as img:
+            ok(img.size == (1280, 800), "card is 1280x800")
+
+
+# ----------------------------------------------------------------- timing ---
+def test_timing():
+    print("timing")
+    now = datetime(2026, 12, 9, 10, 2, 30, tzinfo=NY)
+    ok(abs(seconds_to_next_boundary(now, 20) - 170) < 1, "waits for the 5-min boundary + delay")
+    now2 = datetime(2026, 12, 9, 10, 5, 40, tzinfo=NY)
+    ok(abs(seconds_to_next_boundary(now2, 20) - 280) < 1, "next boundary is the following 5 minutes")
+    now3 = datetime(2026, 12, 9, 10, 4, 59, tzinfo=NY)
+    ok(abs(seconds_to_next_boundary(now3, 20) - 21) < 1, "wakes just after the boundary closes")
+    ok(last_closed_bar(datetime(2026, 12, 9, 11, 47, tzinfo=NY)).minute == 45,
+       "last closed bar boundary")
+
+
+# ---------------------------------------------------------------- movers ---
+def test_movers_parsing():
+    print("movers: parsing and filters")
+    cfg = load_movers(None)
+    ok(cfg["move_pct"] == 5.0 and cfg["volume_spike_mult"] == 3.0, "defaults: 5% and 3x")
+    ok(cfg["direction"] == "up", "default direction is up only")
+
+    rows = movers.parse_snapshot_rows({"result": [
+        {"symbol": "AUID", "price": "0.5941", "pre_close": "0.3987",
+         "change_ratio": "0.4901", "volume": "675,891,400", "turnover": "268000000"}]})
+    ok(len(rows) == 1 and rows[0]["symbol"] == "AUID", "webull snapshot parsed")
+    ok(abs(movers.pct_change(rows[0]) - 49.01) < 0.01, "pct from price vs previous close")
+    ok(abs(rows[0]["dollar_volume"] - 268_000_000) < 1, "turnover used as dollar volume")
+
+    no_prev = {"symbol": "X", "price": 10.5, "prev_close": None, "change_ratio": 0.05}
+    ok(abs(movers.pct_change(no_prev) - 5.0) < 1e-9, "change_ratio fraction becomes percent")
+
+    alp = movers.parse_snapshot_rows({"AAPL": {
+        "dailyBar": {"c": 110.0, "v": 1000, "vw": 105.0}, "prevDailyBar": {"c": 100.0}}})
+    ok(abs(movers.pct_change(alp[0]) - 10.0) < 1e-9, "alpaca daily bar pct")
+    ok(abs(alp[0]["dollar_volume"] - 105_000) < 1e-6, "alpaca dollar volume uses vwap")
+
+    sample = movers.parse_snapshot_rows({"result": [
+        {"symbol": "BIG", "price": "10.60", "pre_close": "10.00", "turnover": "5000000"},
+        {"symbol": "SMALL", "price": "10.60", "pre_close": "10.00", "turnover": "500000"},
+        {"symbol": "FLAT", "price": "10.10", "pre_close": "10.00", "turnover": "5000000"},
+        {"symbol": "DOWN", "price": "9.00", "pre_close": "10.00", "turnover": "5000000"},
+    ]})
+    ok([m.symbol for m in movers.find_movers(sample, dict(cfg, direction="both"))] == ["DOWN", "BIG"],
+       "5% + liquidity filters, biggest move first")
+    ok([m.symbol for m in movers.find_movers(sample, cfg)] == ["BIG"], "up-only drops the loser")
+    ok([m.symbol for m in movers.find_movers(sample, dict(cfg, direction="down"))] == ["DOWN"],
+       "direction=down drops winners")
+
+
+def test_movers_format():
+    print("movers: message shape")
+    cfg = load_movers(None)
+    at = datetime(2026, 12, 9, 11, 45, tzinfo=NY)
+    m = movers.Mover("BIG", 6.0, 10.6, 10.0, 5_000_000, at)
+    sp = movers.VolumeSpike("BIG", 4.2, 10.6, 400_000, 4_240_000, at)
+
+    ok(movers.fmt_vol(150_100) == "150.1K" and movers.fmt_vol(411_000) == "411K"
+       and movers.fmt_vol(1_200_000) == "1.2M", "volume formatting")
+
+    move_lines = movers.format_alert(m, minute_volume=150_100, cfg=cfg).split("\n")
+    ok(move_lines == [
+        "🚀 شراء",
+        "🔹 الرمز | BIG",
+        "🔹 الحالة | حركة 5%",
+        "🟢 الاتجاه | صعود",
+        "💰 السعر الحالي | 10.60$ (+6.0%)",
+        "📊 حجم 1 دقيقة | 150.1K",
+        "💵 السيولة | 5.00M$",
+        "⏰ الوقت | 11:45:00",
+    ], f"move alert shape ({move_lines})")
+
+    vol_lines = movers.format_alert(None, sp, minute_volume=411_000, pct=2.0, cfg=cfg).split("\n")
+    ok(vol_lines == [
+        "🔊 فوليوم",
+        "🔹 الرمز | BIG",
+        "🔹 الحالة | فوليوم 4.2x",
+        "🟢 الاتجاه | صعود",
+        "💰 السعر الحالي | 10.60$",
+        "📊 حجم 1 دقيقة | 411K",
+        "💵 السيولة | 4.24M$",
+        "⏰ الوقت | 11:45:00",
+    ], f"volume alert shape ({vol_lines})")
+
+    both = movers.format_alert(m, sp, minute_volume=150_100, cfg=cfg).split("\n")
+    ok(both[0] == "🚀 شراء | 🔊 فوليوم" and both[2] == "🔹 الحالة | حركة 5% + فوليوم 4.2x",
+       "combined message carries both facts")
+    ok(sum(1 for l in both if l.startswith("🔹 الرمز")) == 1, "ticker appears once in the combined message")
+    ok("💰 السعر الحالي | 10.60$ (+6.0%)" in both and "📊 حجم 1 دقيقة | 150.1K" in both,
+       "combined keeps price with % and the 1-minute volume")
+
+    ok(not any("حجم 1 دقيقة" in l for l in movers.format_alert(m, cfg=cfg).split("\n")),
+       "no volume line when the 1-minute read failed")
+    ok(any("الاتجاه | —" in l for l in movers.format_alert(None, sp, cfg={}).split("\n")),
+       "unknown direction is a dash")
+    ok(cfg["show_liquidity"] is True, "liquidity line is on by default")
+    liq = movers.format_alert(m, minute_volume=1, liquidity=268_000_000, cfg=cfg).split("\n")
+    ok(liq[-2] == "💵 السيولة | 268.00M$" and liq[-1].startswith("⏰"), "session turnover, above the time")
+    ok(not any("السيولة" in l for l in movers.format_alert(
+        m, cfg=dict(cfg, show_liquidity=False)).split("\n")), "liquidity can be switched off")
+
+
+def test_movers_rules():
+    print("movers: volume spike + dedupe")
+    cfg = load_movers(None)
+    t0 = datetime(2026, 12, 9, 9, 30, tzinfo=NY)
+
+    def mkbar(i, vol, price=1.0):
+        return {"t": t0 + timedelta(minutes=5 * i), "o": price, "h": price + 0.01,
+                "l": price - 0.01, "c": price, "v": vol}
+
+    quiet = [mkbar(i, 100_000) for i in range(25)]
+    spikes = movers.find_volume_spikes({"AUID": quiet + [mkbar(25, 400_000)]}, cfg,
+                                       now=t0 + timedelta(minutes=130))
+    ok(len(spikes) == 1 and abs(spikes[0].multiple - 4.0) < 1e-9, "4x volume bar flagged")
+    ok(movers.find_volume_spikes({"AUID": quiet + [mkbar(25, 290_000)]}, cfg,
+                                 now=t0 + timedelta(minutes=130)) == [], "2.9x not flagged")
+    ok(movers.find_volume_spikes({"AUID": quiet + [mkbar(25, 400_000, price=0.2)]}, cfg,
+                                 now=t0 + timedelta(minutes=130)) == [],
+       "tiny dollar volume not flagged")
+
+    state = movers.new_state("2026-12-09")
+    ok(movers.should_alert(state, "move", "BIG", 6.0, cfg, "rearm_step_pct"), "first move alert allowed")
+    movers.record_alert(state, "move", "BIG", 6.0, t0)
+    ok(not movers.should_alert(state, "move", "BIG", 6.5, cfg, "rearm_step_pct"),
+       "same symbol silent after the first alert")
+    ok(movers.should_alert(state, "vol", "BIG", 4.2, cfg, "rearm_step_mult"),
+       "volume alert has its own key")
+    ok(movers.should_alert(state, "move", "BIG", 8.5, dict(cfg, rearm_step_pct=2.0), "rearm_step_pct"),
+       "re-arm when the move extends")
+
+
+def test_movers_end_to_end():
+    print("movers: end to end")
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = load_movers(os.path.join(ROOT, "config.movers.fixture.json"))
+        cfg["state_dir"] = tmp
+        cfg["warmup_quiet"] = False
+        provider = FixtureProvider(os.path.join(ROOT, "fixtures", "snapshots_demo.json"))
+        now = datetime(2026, 12, 9, 11, 45, tzinfo=NY)
+        sent = run_pass(cfg, provider, None, Universe(cfg), dry_run=True, now=now)
+        ok(sent == 2, f"two up-moves alert, the loser does not (got {sent})")
+        sent2 = run_pass(cfg, provider, None, Universe(cfg), dry_run=True, now=now + timedelta(minutes=1))
+        ok(sent2 == 0, "second poll is silent")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = load_movers(os.path.join(ROOT, "config.spike.fixture.json"))
+        cfg["state_dir"] = tmp
+        cfg["warmup_quiet"] = False
+        provider = FixtureProvider(os.path.join(ROOT, "fixtures", "spike_demo.json"))
+        now = datetime(2026, 12, 9, 11, 47, tzinfo=NY)
+        sent = run_pass(cfg, provider, None, Universe(cfg), dry_run=True, now=now)
+        ok(sent == 1, f"volume spike alert fires (got {sent})")
+
+
+
+
+# ------------------------------------------------------------- sessions ---
+def test_session_windows():
+    print("session windows")
+    from scanner.movers_runner import feed_for
+
+    cfg = load_movers(None)
+    windows = cfg["sessions"]
+    ok(cal.active_window(datetime(2026, 12, 9, 5, 0, tzinfo=NY), windows) == "premarket", "05:00 ET is premarket")
+    ok(cal.active_window(datetime(2026, 12, 9, 11, 0, tzinfo=NY), windows) == "regular", "11:00 ET is regular")
+    ok(cal.active_window(datetime(2026, 12, 9, 18, 0, tzinfo=NY), windows) == "afterhours", "18:00 ET is afterhours")
+    ok(cal.active_window(datetime(2026, 12, 9, 2, 0, tzinfo=NY), windows) is None, "02:00 ET is outside")
+    ok(cal.active_window(datetime(2026, 12, 9, 21, 0, tzinfo=NY), windows) is None, "21:00 ET is outside")
+    ok(cal.active_window(datetime(2026, 12, 12, 11, 0, tzinfo=NY), windows) is None, "Saturday is closed")
+    ok(cal.active_window(datetime(2026, 12, 25, 11, 0, tzinfo=NY), windows) is None, "Christmas is closed")
+    ok(cal.market_is_open(datetime(2026, 12, 9, 5, 0, tzinfo=NY), windows), "pre-market counts as open now")
+
+    ok(feed_for(cfg, datetime(2026, 12, 9, 11, 0, tzinfo=NY)) == "iex", "regular session uses the live feed")
+    ok(feed_for(cfg, datetime(2026, 12, 9, 5, 0, tzinfo=NY)) == "delayed_sip", "pre-market uses the delayed feed")
+    ok(feed_for(cfg, datetime(2026, 12, 9, 18, 0, tzinfo=NY)) == "delayed_sip", "after-hours uses the delayed feed")
+    ok(feed_for(cfg, datetime(2026, 12, 9, 23, 0, tzinfo=NY)) is None, "outside the windows no feed is polled")
+
+    # a delayed row must not be stamped with the send time
+    now = datetime(2026, 12, 9, 11, 0, tzinfo=NY)
+    row = {"symbol": "X", "price": 2.0, "prev_close": 1.0, "dollar_volume": 5e6,
+           "ts": "2026-12-09T15:45:00Z"}
+    movers_out = movers.find_movers([row], dict(cfg, warmup_quiet=False), now)
+    ok(movers_out and movers_out[0].at.minute == 45, "alert time comes from the data timestamp")
+
+
+def test_run_deadline():
+    print("hosted run deadline")
+    from scanner.movers_runner import loop
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = load_movers(os.path.join(ROOT, "config.movers.fixture.json"))
+        cfg["state_dir"] = tmp
+        cfg["poll_seconds"] = 1
+        provider = FixtureProvider(os.path.join(ROOT, "fixtures", "snapshots_demo.json"))
+        started = datetime.now(NY)
+        loop(cfg, provider, None, run_for_minutes=0.0001)
+        spent = (datetime.now(NY) - started).total_seconds()
+        ok(spent < 5, f"loop returns once the run window is over ({spent:.2f}s)")
+
+
+def test_warmup():
+    print("warm-up")
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = load_movers(os.path.join(ROOT, "config.movers.fixture.json"))
+        cfg["state_dir"] = tmp
+        cfg["warmup_quiet"] = True
+        provider = FixtureProvider(os.path.join(ROOT, "fixtures", "snapshots_demo.json"))
+        now = datetime(2026, 12, 9, 11, 45, tzinfo=NY)
+        first = run_pass(cfg, provider, None, Universe(cfg), dry_run=True, now=now)
+        ok(first == 0, f"first pass is quiet ({first})")
+        state = json.load(open(os.path.join(tmp, "movers.json")))
+        ok(state.get("warmed") is True, "warm-up recorded")
+        ok(any(k.startswith("move:AUID") for k in state["alerted"]), "already-moved names are baselined")
+        later = run_pass(cfg, provider, None, Universe(cfg), dry_run=True, now=now + timedelta(minutes=1))
+        ok(later == 0, "a baselined name does not alert afterwards")
+
+# ------------------------------------------------- bars built from snapshots ---
+def test_volbuild():
+    print("volbuild")
+    from scanner import volbuild
+    from datetime import timezone
+
+    state = {"date": "2026-12-09"}
+    t0 = datetime(2026, 12, 9, 15, 0, 30, tzinfo=timezone.utc)
+    volbuild.observe(state, [{"symbol": "AUID", "price": 1.0, "volume": 1000}], t0)
+    ok(volbuild.minute_volume(state, "AUID") is None, "first poll has no minute volume yet")
+
+    cum = 1000
+    for i in range(1, 7):
+        cum += 600
+        volbuild.observe(
+            state,
+            [{"symbol": "AUID", "price": 1.0 + i / 100, "volume": cum}],
+            t0 + timedelta(minutes=i),
+        )
+    bars = volbuild.bars_map(state, ["AUID"]).get("AUID") or []
+    # minutes 15:01-15:04 close the 15:00 window; 15:05 opens the 15:05 window
+    ok(len(bars) == 2, f"two 5-minute windows touched (got {len(bars)})")
+    ok(abs(sum(b["v"] for b in bars) - 3000) < 1, "every polled share lands in exactly one bar")
+    ok(abs(bars[0]["v"] - 2400) < 1, f"15:00 window holds four minutes (got {bars[0]['v']})")
+    ok(abs(bars[1]["v"] - 600) < 1, "15:05 window holds the fifth minute")
+    ok(bars[0]["h"] >= bars[0]["c"] >= bars[0]["l"], "bar high/low bracket the close")
+    ok(abs(volbuild.minute_volume(state, "AUID") - 600) < 1, "last completed minute volume")
+
+    # a three minute gap spreads its delta over three minutes
+    state2 = {"date": "2026-12-09"}
+    volbuild.observe(state2, [{"symbol": "X", "price": 2.0, "volume": 0}], t0)
+    volbuild.observe(state2, [{"symbol": "X", "price": 2.0, "volume": 900}], t0 + timedelta(minutes=3))
+    volbuild.observe(state2, [{"symbol": "X", "price": 2.0, "volume": 900}], t0 + timedelta(minutes=6))
+    bars2 = volbuild.bars_map(state2, ["X"]).get("X") or []
+    ok(sum(b["v"] for b in bars2) > 0, "gap delta lands in the bar series")
+
+    # a volume counter that resets (new session) must not produce a negative bar
+    state3 = {"date": "2026-12-09"}
+    volbuild.observe(state3, [{"symbol": "Y", "price": 3.0, "volume": 5000}], t0)
+    volbuild.observe(state3, [{"symbol": "Y", "price": 3.0, "volume": 200}], t0 + timedelta(minutes=1))
+    volbuild.observe(state3, [{"symbol": "Y", "price": 3.0, "volume": 200}], t0 + timedelta(minutes=6))
+    ok(not volbuild.bars_map(state3, ["Y"]), "counter reset is ignored")
+
+    # seeding never overwrites bars the bot already built
+    state4 = {"date": "2026-12-09"}
+    volbuild.observe(state4, [{"symbol": "Z", "price": 1.0, "volume": 0}], t0)
+    volbuild.observe(state4, [{"symbol": "Z", "price": 1.0, "volume": 100}], t0 + timedelta(minutes=1))
+    volbuild.observe(state4, [{"symbol": "Z", "price": 1.0, "volume": 100}], t0 + timedelta(minutes=6))
+    built = len(volbuild.bars_map(state4, ["Z"]).get("Z") or [])
+    seed = {"Z": [{"t": t0 - timedelta(minutes=5), "o": 1, "h": 1, "l": 1, "c": 1, "v": 50},
+                  {"t": t0 - timedelta(minutes=10), "o": 1, "h": 1, "l": 1, "c": 1, "v": 40}]}
+    added = volbuild.seed(state4, seed, t0 + timedelta(minutes=6))
+    after = len(volbuild.bars_map(state4, ["Z"]).get("Z") or [])
+    ok(added == 2 and after == built + 2, "seed adds older bars without replacing built ones")
+
+
+class _Resp:
+    def __init__(self, body, status=200):
+        self._body = body
+        self.status_code = status
+        self.text = str(body)
+
+    def json(self):
+        return self._body
+
+
+class _Session:
+    """Stands in for requests.Session with canned Alpaca payloads."""
+
+    def __init__(self, routes):
+        self.routes = routes
+        self.headers = {}
+        self.calls = []
+
+    def get(self, url, params=None, timeout=None):
+        path = url.split("data.alpaca.markets")[-1]
+        self.calls.append((path, params))
+        for key, body in self.routes.items():
+            if path.startswith(key):
+                return _Resp(body)
+        return _Resp({"message": "not found"}, 404)
+
+
+def test_stale_bar_guard():
+    print("stale bar guard")
+    now = datetime(2026, 12, 9, 11, 47, tzinfo=NY)
+    cfg = load_movers(None)
+    bars = []
+    start = now - timedelta(minutes=120)
+    for i in range(22):
+        bars.append({"t": start + timedelta(minutes=5 * i), "o": 1, "h": 1, "l": 1, "c": 1, "v": 1000})
+    bars[-1]["v"] = 900_000  # a big bar, but it closed more than 12 minutes ago
+    ok(movers.find_volume_spikes({"X": bars}, cfg, now) == [], "a stale bar does not alert")
+    fresh = [dict(b) for b in bars]
+    for i, b in enumerate(fresh):
+        b["t"] = now - timedelta(minutes=5 * (len(fresh) - i))
+    fresh[-1]["t"] = now - timedelta(minutes=6)
+    fresh[-1]["v"] = 900_000
+    ok(len(movers.find_volume_spikes({"X": fresh}, cfg, now)) == 1, "a fresh bar does alert")
+
+
+def test_alpaca_provider():
+    print("alpaca provider")
+    from scanner.providers.alpaca import AlpacaProvider
+
+    universe_body = {
+        "most_actives": [
+            {"symbol": "FFAI", "volume": 225934603, "trade_count": 170739},
+            {"symbol": "AUID", "volume": 167374976, "trade_count": 276077},
+            {"symbol": "SOXL", "volume": 130779349, "trade_count": 940632},
+        ]
+    }
+    trades_body = {"most_actives": [{"symbol": "MOBX", "volume": 107554439, "trade_count": 359548},
+                                    {"symbol": "FFAI", "volume": 225934603, "trade_count": 170739}]}
+    snap_body = {
+        "AUID": {
+            "latestTrade": {"p": 0.5, "t": "2026-12-09T16:13:59Z"},
+            "dailyBar": {"c": 0.5, "v": 434315, "vw": 0.56, "o": 0.54, "h": 0.62, "l": 0.49},
+            "prevDailyBar": {"c": 0.3949, "v": 3348099, "vw": 0.52, "o": 0.41, "h": 0.65, "l": 0.37},
+        }
+    }
+    session = _Session({
+        "/v1beta1/screener/stocks/most-actives": universe_body,
+        "/v2/stocks/snapshots": snap_body,
+        "/v2/stocks/bars": {"bars": {"AUID": [{"t": "2026-12-09T15:00:00Z", "o": 1, "h": 1, "l": 1, "c": 1, "v": 10}]}},
+    })
+    p = AlpacaProvider("key", "secret")
+    p.s = session
+    # the trades call returns a different body, so route it by parameter
+    def get(url, params=None, timeout=None):
+        path = url.split("data.alpaca.markets")[-1]
+        session.calls.append((path, params))
+        if path.startswith("/v1beta1/screener/stocks/most-actives"):
+            return _Resp(trades_body if (params or {}).get("by") == "trades" else universe_body)
+        if path.startswith("/v2/stocks/snapshots"):
+            return _Resp(snap_body)
+        return _Resp({"bars": {"AUID": [{"t": "2026-12-09T15:00:00Z", "o": 1, "h": 1, "l": 1, "c": 1, "v": 10},
+                                         {"t": "2026-12-09T15:05:00Z", "o": 1, "h": 1, "l": 1, "c": 1, "v": 20}]}})
+    session.get = get
+
+    symbols = p.movers_universe(200)
+    ok(symbols == ["FFAI", "AUID", "SOXL", "MOBX"], f"universe merges volume and trades ({symbols})")
+    ok(p.consolidated_volume["FFAI"] == 225934603, "consolidated volume captured from the screener")
+
+    rows = p.snapshot_rows(["AUID"])
+    ok(len(rows) == 1, "snapshot parsed")
+    row = rows[0]
+    ok(abs(row["dollar_volume"] - 167374976 * 0.5) < 1, "liquidity uses consolidated volume x price")
+    ok(row["dollar_volume_feed"] < row["dollar_volume"], "IEX-only turnover kept separately")
+    ok(abs(movers.pct_change(row) - 26.6) < 1, f"move computed off the previous close ({movers.pct_change(row):.2f})")
+
+    bars = p.fetch_bars(["AUID"], count=1)
+    ok(len(bars["AUID"]) == 1, "fetch_bars honours count")
+    ok(p.minute_volume(["AUID"]) == {}, "no recent minute bars on the free plan")
+    ok(p.supports_minute_bars is False, "provider declares that bars are built locally")
+
+
+if __name__ == "__main__":
+    test_calendar()
+    test_indicators()
+    test_sessions()
+    test_strategy()
+    test_webull_parse()
+    test_text_and_card()
+    test_timing()
+    test_movers_parsing()
+    test_movers_format()
+    test_movers_rules()
+    test_movers_end_to_end()
+    test_session_windows()
+    test_warmup()
+    test_run_deadline()
+    test_volbuild()
+    test_stale_bar_guard()
+    test_alpaca_provider()
+    print(f"\n{checks} checks passed")

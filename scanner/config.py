@@ -1,0 +1,124 @@
+"""Config defaults + loader. Any value can be overridden in config.json."""
+from __future__ import annotations
+
+import json
+import os
+from copy import deepcopy
+
+DEFAULTS: dict = {
+    # --- data source -----------------------------------------------------
+    "provider": "webull",              # webull | alpaca | fixture
+    "feed_label": "Webull OpenAPI",     # printed on the card footer
+    "feed_note": "",                    # e.g. "بيانات لحظية" - appended to the source line
+    "history_bars": 500,                # 5-min bars pulled per symbol (~6 sessions)
+    "universe_size": 40,                # symbols scanned each pass
+    "symbols": [],                      # extra symbols always scanned (his own list)
+    "volume_scale": 1.0,                # 0.03 when running Alpaca IEX, 1.0 for full tape
+
+    # --- strategy --------------------------------------------------------
+    "min_session_bars": 24,             # 24 x 5m = first two hours
+    "base_bars": 6,                     # length of the base that must hold
+    "atr_len": 14,
+    "vol_ratio_len": 20,
+    "min_price": 0.30,
+    "max_price": 20.0,
+    "min_dollar_volume": 2_000_000,
+    "rvol_min": 1.0,
+    "trigger_vol_ratio": 1.2,           # reclaim candle vs 20-bar average
+    "base_max_pct": 4.5,                # base height as % of price
+    "base_vol_max_ratio": 1.0,          # base volume vs the bars before it
+    "min_impulse_pct": 0.06,            # session high must be 6% above the base floor
+    "touch_atr": 0.35,                  # how close to the floor counts as a test
+    "min_close_pos": 0.55,              # reclaim close in the top part of the bar
+    "min_body_ratio": 0.15,             # reclaim candle body / range
+    "max_zone_pct": 3.0,                # reject if the reclaim closed this far above the floor
+    "stop_atr": 0.5,                    # stop distance below the floor in ATR
+    "min_risk_pct": 2.0,                # never tighter than this
+    "max_risk_pct": 12.0,
+    "r_ladder": [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0],  # targets in multiples of risk
+
+    # --- delivery --------------------------------------------------------
+    "telegram_chat_id": "",
+    "send_cards": True,
+    "cooldown_minutes": 60,
+    "state_dir": "state",
+    "card_dir": "cards",
+
+    # --- runtime ---------------------------------------------------------
+    "poll_delay_seconds": 20,           # wait after the 5-min boundary for the bar to settle
+    "max_symbols_per_request": 40,
+    "log_level": "INFO",
+}
+
+
+MOVERS_DEFAULTS: dict = {
+    # --- what counts as a mover -----------------------------------------
+    "move_pct": 5.0,                    # percent move from the previous close
+    "direction": "up",                  # up (his choice) | down | both
+    "min_dollar_volume": 1_000_000,     # skip thin names, in dollars of turnover
+    "min_price": 0.10,
+    "max_price": 1000.0,
+    "rearm_step_pct": 0,                # 0 = one alert per symbol per session
+    "show_liquidity": True,             # سيولة line, session turnover
+
+    # --- volume spike alert ----------------------------------------------
+    "enable_move_alerts": True,
+    "enable_volume_alerts": True,
+    "volume_spike_mult": 3.0,           # 5-min volume vs the 20-bar average
+    "spike_lookback": 20,
+    "min_spike_dollar_volume": 250_000, # the spike bar itself must be real money
+    "rearm_step_mult": 0,               # 0 = one spike alert per symbol per session
+    "bars_count": 30,                   # 5-min bars pulled per symbol for the check
+    "bar_settle_seconds": 20,           # wait this long after the bar closes
+    "spike_max_bar_age_minutes": 10,    # ignore a spike whose bar is older than this
+    "warmup_quiet": True,               # first pass of the session sets a baseline, no alerts
+    "volume_requires_up": True,         # a volume spike on a falling name is not an alert
+
+    # --- polling ---------------------------------------------------------
+    "provider": "alpaca",               # alpaca (live) | webull | fixture
+    "sessions": [                       # ET wall clock, trading days only
+        {"name": "premarket", "start": "04:00", "end": "09:30"},
+        {"name": "regular", "start": "09:30", "end": "16:00"},
+        {"name": "afterhours", "start": "16:00", "end": "20:00"},
+    ],
+    "feed_regular": "iex",              # real-time single exchange, free plan
+    "feed_extended": "delayed_sip",     # all exchanges, 15 minutes behind, free plan
+    "poll_seconds": 60,
+    "universe_size": 300,
+    "universe_refresh_minutes": 15,
+    "snapshot_batch": 100,              # symbols per snapshot request
+    "symbols": [],                      # extra symbols always watched
+    "telegram_chat_id": "",
+    "state_dir": "state",
+    "log_level": "INFO",
+}
+
+
+def _apply_env(cfg: dict) -> dict:
+    cfg["webull_app_key"] = os.environ.get("WEBULL_APP_KEY", "")
+    cfg["webull_app_secret"] = os.environ.get("WEBULL_APP_SECRET", "")
+    cfg["webull_region"] = os.environ.get("WEBULL_REGION", "us")
+    cfg["webull_endpoint"] = os.environ.get("WEBULL_ENDPOINT", "")
+    cfg["alpaca_key_id"] = os.environ.get("APCA_API_KEY_ID", "")
+    cfg["alpaca_secret"] = os.environ.get("APCA_API_SECRET_KEY", "")
+    cfg["telegram_bot_token"] = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    if os.environ.get("TELEGRAM_CHAT_ID"):
+        cfg["telegram_chat_id"] = os.environ["TELEGRAM_CHAT_ID"]
+    return cfg
+
+
+def load_movers(path: str | None) -> dict:
+    cfg = deepcopy(MOVERS_DEFAULTS)
+    if path and os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            cfg.update(json.load(fh))
+    return _apply_env(cfg)
+
+
+def load(path: str | None) -> dict:
+    cfg = deepcopy(DEFAULTS)
+    if path and os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            cfg.update(json.load(fh))
+    # secrets only ever come from the environment / a vault-injected env file
+    return _apply_env(cfg)

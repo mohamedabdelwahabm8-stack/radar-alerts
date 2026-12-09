@@ -1,0 +1,11 @@
+# the alert state is committed on purpose when the bot runs on GitHub Actions,
+# so a new job picks up where the last one stopped instead of re-alerting
+state/*
+!state/movers.json
+state-demo/
+cards/
+__pycache__/
+*.pyc
+.env
+venv/
+webull_data_sdk.log

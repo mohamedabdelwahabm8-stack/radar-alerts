@@ -1,0 +1,70 @@
+name: radar-alerts
+
+# Covers 04:00-20:00 ET on trading days. Times are UTC, so the two DST ends of
+# the year are both inside the span; the bot itself knows the ET windows and
+# idles outside them.
+#   08:00 UTC -> 03:00/04:00 ET   (first block)
+#   13:40 UTC -> 08:40/09:40 ET
+#   19:20 UTC -> 14:20/15:20 ET, runs to 01:00 UTC (20:00/21:00 ET)
+on:
+  schedule:
+    - cron: "0 8 * * 1-5"
+    - cron: "40 13 * * 1-5"
+    - cron: "20 19 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      run_minutes:
+        description: "How long to run, in minutes (335 is a full block)"
+        required: false
+        default: "335"
+
+concurrency:
+  group: radar-alerts
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350          # hard cap is 360; stop early to commit state
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: pip install -r requirements.txt
+
+      - name: Run the bot
+        env:
+          APCA_API_KEY_ID: ${{ secrets.APCA_API_KEY_ID }}
+          APCA_API_SECRET_KEY: ${{ secrets.APCA_API_SECRET_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python -m scanner.movers_runner --config config.movers.json --run-for-minutes ${{ github.event.inputs.run_minutes || '335' }}
+
+      - name: Keep the audit log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: alerts-${{ github.run_id }}
+          path: state/movers.jsonl
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Save state so the next block does not re-alert
+        if: always()
+        run: |
+          git config user.name  "radar-bot"
+          git config user.email "radar-bot@users.noreply.github.com"
+          git add state/movers.json
+          if git diff --cached --quiet; then
+            echo "state unchanged"
+          else
+            git commit -m "state $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            git push
+          fi

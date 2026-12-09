@@ -1,0 +1,7 @@
+{
+  "provider": "fixture",
+  "fixture_path": "fixtures/demo_auid.json",
+  "feed_label": "Webull OpenAPI",
+  "state_dir": "state-demo",
+  "card_dir": "cards"
+}

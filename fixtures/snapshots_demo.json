@@ -1,0 +1,46 @@
+{
+ "symbol": "DEMO",
+ "snapshots": [
+  {
+   "symbol": "AUID",
+   "price": "0.5941",
+   "pre_close": "0.3987",
+   "volume": "675891400",
+   "turnover": "268000000",
+   "minute_volume": 150100
+  },
+  {
+   "symbol": "GMM",
+   "price": "1.2000",
+   "pre_close": "1.0000",
+   "volume": "2000000",
+   "turnover": "2400000",
+   "minute_volume": 411000
+  },
+  {
+   "symbol": "DOWN",
+   "price": "2.0000",
+   "pre_close": "2.2000",
+   "volume": "5000000",
+   "turnover": "11000000",
+   "minute_volume": 220000
+  },
+  {
+   "symbol": "XHG",
+   "price": "4.9400",
+   "pre_close": "4.4000",
+   "volume": "100000",
+   "turnover": "494000",
+   "minute_volume": 50000
+  },
+  {
+   "symbol": "FLAT",
+   "price": "10.00",
+   "pre_close": "9.90",
+   "volume": "9000000",
+   "turnover": "89000000",
+   "minute_volume": 900000
+  }
+ ],
+ "sessions": []
+}

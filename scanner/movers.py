@@ -1,0 +1,350 @@
+"""The 5% mover alert.
+
+Simple by design: given a batch of snapshots, find the symbols that moved at
+least N% from the previous close with at least N dollars of turnover, and turn
+each one into a single line of text. No chart, no targets.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, asdict
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+NY = ZoneInfo("America/New_York")
+
+
+@dataclass
+class Mover:
+    symbol: str
+    pct: float
+    price: float
+    prev_close: float | None
+    dollar_volume: float
+    at: datetime
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["at"] = self.at.isoformat()
+        return d
+
+
+@dataclass
+class VolumeSpike:
+    symbol: str
+    multiple: float
+    price: float
+    bar_volume: float
+    dollar_volume: float
+    at: datetime
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["at"] = d["at"].isoformat()
+        return d
+
+
+_FRACTION = re.compile(r"\.(\d{6})\d+")
+
+
+def parse_ts(value):
+    """Tolerant ISO parser: Alpaca sends nanoseconds, fromisoformat stops at six."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    text = _FRACTION.sub(r".\1", text)
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _num(value, default=None):
+    if value is None or value == "":
+        return default
+    try:
+        return float(str(value).replace(",", "").replace("$", ""))
+    except (TypeError, ValueError):
+        return default
+
+
+def parse_snapshot_rows(body) -> list[dict]:
+    """Normalise a snapshot response from either provider into flat rows.
+
+    Webull: [{"symbol","price","pre_close","change_ratio","volume","turnover",...}]
+            change_ratio arrives as a fraction ("0.0082").
+    Alpaca: {"AAPL": {"dailyBar": {...}, "prevDailyBar": {...}, ...}}
+    """
+    rows: list[dict] = []
+
+    if isinstance(body, dict) and body and all(isinstance(v, dict) for v in body.values()) \
+            and "dailyBar" in next(iter(body.values()), {}):
+        for symbol, snap in body.items():
+            daily = snap.get("dailyBar") or {}
+            prev = snap.get("prevDailyBar") or {}
+            price = _num(daily.get("c"))
+            prev_close = _num(prev.get("c"))
+            volume = _num(daily.get("v"), 0.0)
+            vw = _num(daily.get("vw")) or price
+            rows.append(
+                {
+                    "symbol": str(symbol).upper(),
+                    "price": price,
+                    "prev_close": prev_close,
+                    "change_ratio": None,
+                    "volume": volume,
+                    "dollar_volume": (volume or 0.0) * (vw or 0.0),
+                    "ts": (snap.get("latestTrade") or {}).get("t") or daily.get("t"),
+                }
+            )
+        return rows
+
+    items = body
+    if isinstance(body, dict):
+        items = body.get("result") or body.get("data") or body.get("snapshots") or []
+    if isinstance(items, dict):
+        items = [items]
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        symbol = item.get("symbol") or item.get("ticker")
+        if not symbol:
+            continue
+        price = _num(item.get("price")) or _num(item.get("close"))
+        prev_close = _num(item.get("pre_close")) or _num(item.get("prev_close")) or _num(item.get("previous_close"))
+        volume = _num(item.get("volume"), 0.0) or 0.0
+        turnover = _num(item.get("turnover")) or _num(item.get("dollar_volume"))
+        rows.append(
+            {
+                "symbol": str(symbol).upper(),
+                "price": price,
+                "prev_close": prev_close,
+                "change_ratio": _num(item.get("change_ratio")),
+                "volume": volume,
+                "dollar_volume": turnover if turnover else (price or 0.0) * volume,
+                "ts": item.get("last_trade_time"),
+            }
+        )
+    return rows
+
+
+def pct_change(row: dict) -> float | None:
+    price = row.get("price")
+    prev = row.get("prev_close")
+    if price and prev and prev > 0:
+        return (price / prev - 1.0) * 100.0
+    ratio = row.get("change_ratio")
+    if ratio is not None:
+        # Webull sends a fraction (0.0082); tolerate a provider that sends percent.
+        return ratio * 100.0 if abs(ratio) <= 2.0 else ratio
+    return None
+
+
+def find_movers(rows: list[dict], cfg: dict, now: datetime | None = None) -> list[Mover]:
+    now = now or datetime.now(NY)
+    out: list[Mover] = []
+    for row in rows:
+        symbol = row.get("symbol")
+        price = row.get("price")
+        if not symbol or not price:
+            continue
+        pct = pct_change(row)
+        if pct is None:
+            continue
+        if abs(pct) < cfg["move_pct"]:
+            continue
+        direction = cfg.get("direction", "both")
+        if direction == "up" and pct < 0:
+            continue
+        if direction == "down" and pct > 0:
+            continue
+        if not (cfg["min_price"] <= price <= cfg["max_price"]):
+            continue
+        dollar = row.get("dollar_volume") or 0.0
+        if dollar < cfg["min_dollar_volume"]:
+            continue
+        at = now
+        parsed = parse_ts(row.get("ts"))
+        if parsed is not None:
+            # never claim a time in the future, and never hide a delayed feed
+            at = parsed if parsed <= now + timedelta(seconds=5) else now
+        out.append(
+            Mover(
+                symbol=symbol,
+                pct=round(pct, 2),
+                price=price,
+                prev_close=row.get("prev_close"),
+                dollar_volume=dollar,
+                at=at,
+            )
+        )
+    out.sort(key=lambda m: -abs(m.pct))
+    return out
+
+
+def fmt_price(price: float) -> str:
+    return f"{price:.4f}$" if price < 1 else f"{price:.2f}$"
+
+
+def fmt_money(value: float) -> str:
+    if value >= 1e9:
+        return f"{value / 1e9:.2f}B$"
+    if value >= 1e6:
+        return f"{value / 1e6:.2f}M$"
+    if value >= 1e3:
+        return f"{value / 1e3:.0f}K$"
+    return f"{value:.0f}$"
+
+
+def fmt_vol(value: float) -> str:
+    """Share counts the way the reference cards show them: 150.1K, 411K, 1.2M."""
+    if value >= 1e9:
+        return f"{value / 1e9:.1f}B".replace(".0B", "B")
+    if value >= 1e6:
+        return f"{value / 1e6:.1f}M".replace(".0M", "M")
+    if value >= 1e3:
+        return f"{value / 1e3:.1f}K".replace(".0K", "K")
+    return f"{value:.0f}"
+
+
+def format_alert(mover: Mover | None = None, spike: VolumeSpike | None = None,
+                 minute_volume: float | None = None, pct: float | None = None,
+                 liquidity: float | None = None, cfg: dict | None = None) -> str:
+    """Stacked message in the shape he asked for, one field per line.
+
+    🚀 شراء
+    🔹 الرمز | AUID
+    🔹 الحالة | حركة 5%
+    🟢 الاتجاه | صعود
+    💰 السعر الحالي | 0.5941$ (+49.0%)
+    📊 حجم 1 دقيقة | 150.1K
+    💵 السيولة | 268.00M$
+    ⏰ الوقت | 11:45:00
+
+    minute_volume is the volume of the last completed 1-minute bar. The line is
+    left out when we could not read it, rather than printing something else in
+    its place.
+    """
+    if mover is None and spike is None:
+        raise ValueError("nothing to format")
+    cfg = cfg or {}
+    symbol = mover.symbol if mover else spike.symbol
+    at = mover.at if mover else spike.at
+    price = mover.price if mover else spike.price
+    if pct is None and mover is not None:
+        pct = mover.pct
+
+    lines = []
+    if mover is not None and spike is not None:
+        lines.append("🚀 شراء | 🔊 فوليوم")
+    elif mover is not None:
+        lines.append("🚀 شراء")
+    else:
+        lines.append("🔊 فوليوم")
+
+    lines.append(f"🔹 الرمز | {symbol}")
+    threshold = cfg.get("move_pct", 5)
+    if mover is not None and spike is not None:
+        lines.append(f"🔹 الحالة | حركة {threshold:g}% + فوليوم {spike.multiple:.1f}x")
+    elif mover is not None:
+        lines.append(f"🔹 الحالة | حركة {threshold:g}%")
+    else:
+        lines.append(f"🔹 الحالة | فوليوم {spike.multiple:.1f}x")
+
+    if pct is None:
+        lines.append("🟢 الاتجاه | —")
+    else:
+        lines.append(f"🟢 الاتجاه | {'صعود' if pct >= 0 else 'هبوط'}")
+
+    price_line = f"💰 السعر الحالي | {fmt_price(price)}"
+    if mover is not None:
+        price_line += f" ({mover.pct:+.1f}%)"
+    lines.append(price_line)
+
+    if minute_volume is not None:
+        lines.append(f"📊 حجم 1 دقيقة | {fmt_vol(minute_volume)}")
+    if cfg.get("show_liquidity"):
+        # session turnover when we have it; the alert's own dollar figure otherwise
+        dollar = liquidity if liquidity is not None else (mover.dollar_volume if mover else spike.dollar_volume)
+        lines.append(f"💵 السيولة | {fmt_money(dollar)}")
+
+    lines.append(f"⏰ الوقت | {at.astimezone(NY).strftime('%H:%M:%S')}")
+    return "\n".join(lines)
+
+
+def find_volume_spikes(bars_map: dict[str, list[dict]], cfg: dict, now: datetime | None = None) -> list[VolumeSpike]:
+    """Symbols whose last completed 5-minute bar traded >= N x its 20-bar average."""
+    from .providers.base import split_sessions
+
+    now = now or datetime.now(NY)
+    look = cfg["spike_lookback"]
+    out: list[VolumeSpike] = []
+    for symbol, bars in bars_map.items():
+        if not bars:
+            continue
+        sessions = split_sessions(bars, now)
+        if not sessions:
+            continue
+        today = sessions[-1]
+        if today[-1]["t"].astimezone(NY).date() != now.astimezone(NY).date():
+            continue  # only today's tape
+        if len(today) < look + 1:
+            continue
+        last = today[-1]
+        max_age = cfg.get("spike_max_bar_age_minutes") or 0
+        if max_age and (now - last["t"]).total_seconds() > max_age * 60:
+            continue  # a stale bar (lagging feed, or a seeded bar) is not a live spike
+        prior = today[-(look + 1):-1]
+        avg = sum(b["v"] for b in prior) / len(prior)
+        if avg <= 0:
+            continue
+        multiple = last["v"] / avg
+        if multiple < cfg["volume_spike_mult"]:
+            continue
+        dollar = ((last["h"] + last["l"] + last["c"]) / 3.0) * last["v"]
+        if dollar < cfg["min_spike_dollar_volume"]:
+            continue
+        out.append(
+            VolumeSpike(
+                symbol=symbol,
+                multiple=round(multiple, 2),
+                price=last["c"],
+                bar_volume=last["v"],
+                dollar_volume=dollar,
+                at=now,
+            )
+        )
+    out.sort(key=lambda s: -s.multiple)
+    return out
+
+
+# ------------------------------------------------------------------ state ---
+def new_state(today: str) -> dict:
+    return {"date": today, "alerted": {}}
+
+
+def _key(kind: str, symbol: str) -> str:
+    return f"{kind}:{symbol}"
+
+
+def should_alert(state: dict, kind: str, symbol: str, value: float, cfg: dict, step_key: str) -> bool:
+    """Once per symbol per session per alert type.
+
+    kind is "move" or "vol", so a stock can alert once for a move and once for a
+    volume spike. Re-alerts only happen when the value extends by step_key.
+    """
+    seen = state["alerted"].get(_key(kind, symbol))
+    if not seen:
+        return True
+    step = cfg.get(step_key) or 0
+    if step > 0 and abs(value) >= abs(seen.get("value", 0)) + step:
+        return True
+    return False
+
+
+def record_alert(state: dict, kind: str, symbol: str, value: float, at: datetime) -> None:
+    state["alerted"][_key(kind, symbol)] = {"value": value, "ts": at.isoformat()}

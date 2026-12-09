@@ -1,0 +1,20 @@
+[Unit]
+Description=5-minute US stock setup scanner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/signals-bot
+EnvironmentFile=/opt/signals-bot/.env
+# the alerts bot is the one that runs by default
+ExecStart=/usr/bin/python3 -m scanner.movers_runner --config config.json
+# card scanner instead:
+# ExecStart=/usr/bin/python3 -m scanner.runner --config config.json
+Restart=always
+RestartSec=30
+StandardOutput=append:/opt/signals-bot/scanner.log
+StandardError=append:/opt/signals-bot/scanner.log
+
+[Install]
+WantedBy=multi-user.target
