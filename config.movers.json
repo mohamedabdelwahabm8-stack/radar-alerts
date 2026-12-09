@@ -12,7 +12,7 @@
   "direction": "up",
   "show_liquidity": true,
   "spike_max_bar_age_minutes": 10,
-  "baseline_digest": true,
+  "baseline_digest": false,
   "digest_cap": 25,
   "followup_step_pct": 10,
   "rearm_below_pct": 4.5,

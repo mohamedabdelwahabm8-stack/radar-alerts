@@ -196,10 +196,16 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
         # every poll feeds the local 1-minute / 5-minute series (volbuild)
         volbuild.observe(state, rows, now)
         pct_by = {row["symbol"]: pct_change(row) for row in rows}
-        digest_due = bool(digest and rows and cfg.get("baseline_digest", True))
+        # The start of a block always gets a pass of its own: the plan card and
+        # the "already past the line" bookkeeping happen there. Whether the list
+        # of names is also sent as one digest message is a separate switch.
+        digest_due = bool(digest and rows)
+        send_digest = bool(cfg.get("baseline_digest", True))
         rearm_below = float(cfg.get("rearm_below_pct", 4.5))
         warmup = cfg.get("warmup_quiet") and not state.get("warmed") and not digest_due
-        if cfg["enable_move_alerts"] and not warmup and not digest_due:
+        # individual alerts are held back on the block-start pass only when the
+        # digest is going out, because those names are in it
+        if cfg["enable_move_alerts"] and not warmup and not (digest_due and send_digest):
             # One alert on every fresh cross of the entry threshold (re-armed
             # once the name drops below the hysteresis line), then one alert per
             # further 10% rung. No daily limit on either.
@@ -263,24 +269,29 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
         # already past the threshold goes out as one message, strongest first,
         # and is recorded so those names do not each alert again today.
         baseline = find_movers(rows, cfg, now)
-        text = format_digest(baseline, now, cfg)
         ok_sent = False
-        if dry_run or tg is None:
-            print(text)
-            ok_sent = True
-        else:
-            try:
-                tg.send_message(text)
+        if send_digest:
+            text = format_digest(baseline, now, cfg)
+            if dry_run or tg is None:
+                print(text)
                 ok_sent = True
-            except TelegramError as exc:
-                log.error("telegram failed (digest): %s", exc)
-        for mover in baseline:
-            record_alert(state, "move", mover.symbol, mover.pct, now,
-                         level=move_step(mover.pct, cfg))
+            else:
+                try:
+                    tg.send_message(text)
+                    ok_sent = True
+                except TelegramError as exc:
+                    log.error("telegram failed (digest): %s", exc)
+            for mover in baseline:
+                record_alert(state, "move", mover.symbol, mover.pct, now,
+                             level=move_step(mover.pct, cfg))
+            log_message(cfg, "digest", text, ok_sent, count=len(baseline),
+                        delayed=sum(1 for m in baseline if m.delayed))
+        else:
+            # no list message: these names alert on their own crossings instead
+            log.info("digest off: %d names already past %.1f%% left to alert individually",
+                     len(baseline), cfg["move_pct"])
         state["warmed"] = True
         digest_sent = 1 if ok_sent else 0
-        log_message(cfg, "digest", text, ok_sent, count=len(baseline),
-                    delayed=sum(1 for m in baseline if m.delayed))
         if cfg.get("plan_card", True) and baseline:
             try:
                 # the strongest few, because the biggest runner of the day is
