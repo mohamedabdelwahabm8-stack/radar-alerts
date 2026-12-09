@@ -64,10 +64,25 @@ jobs:
         run: |
           git config user.name  "radar-bot"
           git config user.email "radar-bot@users.noreply.github.com"
-          git add state/movers.json
-          if git diff --cached --quiet; then
-            echo "state unchanged"
-          else
-            git commit -m "state $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            git push
-          fi
+          # a code push during a run moves main, so always rebase onto the
+          # remote before writing state; the state file itself is ours
+          cp state/movers.json /tmp/movers-state.json
+          for attempt in 1 2 3; do
+            git fetch -q origin main
+            git reset -q --hard FETCH_HEAD
+            cp /tmp/movers-state.json state/movers.json
+            git add state/movers.json
+            if git diff --cached --quiet; then
+              echo "state unchanged"
+              exit 0
+            fi
+            git commit -q -m "state $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            if git push -q origin HEAD:main; then
+              echo "state pushed on attempt $attempt"
+              exit 0
+            fi
+            echo "push rejected, retrying ($attempt)"
+            sleep 5
+          done
+          echo "::error::could not push state after 3 attempts"
+          exit 1

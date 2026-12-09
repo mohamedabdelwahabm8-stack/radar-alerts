@@ -20,5 +20,14 @@
   "send_gap_seconds": 1.0,
   "pop_enabled": true,
   "pop_pct": 5.0,
-  "pop_window_minutes": 30
+  "pop_window_minutes": 30,
+  "plan_card": true,
+  "plan_stop_min_pct": 5.0,
+  "plan_stop_max_pct": 8.0,
+  "plan_rungs": [
+    5.0,
+    10.0,
+    15.0,
+    25.0
+  ]
 }

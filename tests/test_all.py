@@ -522,6 +522,77 @@ def test_pop_alert():
     ok(lines[-1] == "⏰ الوقت | 11:55:00", "time last")
 
 
+# ------------------------------------------------------------------ plan card --
+def test_plan_card():
+    print("plan card")
+    from scanner import plan as planmod
+
+    cfg = load_movers(None)
+    now = datetime(2026, 12, 9, 12, 4, tzinfo=NY)
+
+    # stop band: tight base with a small ATR hits the 5% floor
+    stop, pct, note, atr_pct, base_dist = planmod.stop_for(99.9, 100.3, 1.0, cfg)
+    ok(abs(pct - 5.0) < 1e-9 and abs(stop - 100.3 * 0.95) < 1e-9,
+       f"tight base and small atr sit on the 5% floor ({pct})")
+    ok("ضيِّق" in note or "ضيّق" in note, "the card says why the stop is tight")
+    # a jumpy name is pushed to the wide end but never past it
+    stop, pct, note, atr_pct, base_dist = planmod.stop_for(99.9, 100.3, 20.0, cfg)
+    ok(abs(pct - 8.0) < 1e-9, f"a large atr is capped at 8% ({pct})")
+    ok("واسع" in note, "the card says why the stop is wide")
+    # a middle case stays where the maths puts it
+    stop, pct, note, atr_pct, base_dist = planmod.stop_for(96.0, 100.0, 4.0, cfg)
+    ok(5.0 < pct < 8.0, f"a middle case lands inside the band ({pct:.2f})")
+    ok("جوّه النطاق" in note, "the card explains the middle case")
+
+    # bars: a drift up, a tight 3-bar base, then a breakout bar
+    t0 = datetime(2026, 12, 9, 9, 30, tzinfo=NY)
+    bars, t, px = [], t0, 95.0
+    for _ in range(12):
+        bars.append({"t": t, "o": px, "h": px + 1.0, "l": px - 0.6, "c": px + 0.4, "v": 1000})
+        t, px = t + timedelta(minutes=5), px + 0.4
+    for _ in range(3):
+        bars.append({"t": t, "o": 100.0, "h": 100.3, "l": 99.9, "c": 100.1, "v": 900})
+        t += timedelta(minutes=5)
+    bars.append({"t": t, "o": 100.2, "h": 101.6, "l": 100.2, "c": 101.5, "v": 5000})
+
+    base = planmod.find_base(bars)
+    ok(base is not None and abs(base.hi - 100.3) < 1e-9 and abs(base.lo - 99.9) < 1e-9,
+       f"base found from the bars ({base})")
+    ok(base.bars == 3 and base.bars_since == 0, "base is the three bars before the breakout")
+
+    plan = planmod.build_plan("TEST", bars, [], 101.5, cfg, now, liquidity=5_000_000)
+    ok(plan is not None, "plan built for a breakout still near the base")
+    ok(len(plan.targets) == 4, "four rungs")
+    rungs = [round(pct, 2) for _, pct, _ in plan.targets]
+    ok(rungs == [5.0, 10.0, 15.0, 25.0], f"rungs are the fixed ladder ({rungs})")
+    tops = [round(level, 4) for level, _, _ in plan.targets]
+    ok(tops == [round(100.3 * r, 4) for r in (1.05, 1.10, 1.15, 1.25)],
+       f"rungs measured from the top of the zone ({tops})")
+    ok(plan.stop < 100.3 * 0.95 + 1e-6, "stop is below the zone top by at least 5%")
+
+    text = planmod.format_plan(plan, cfg)
+    lines = text.split("\n")
+    ok(lines[0] == "🧭 خطة TEST", f"card header ({lines[0]})")
+    ok(any(l.startswith("🟦 منطقة الشراء | 99.90$ - 100.30$") for l in lines), "zone line is a range")
+    ok(any(l.startswith("🛑 الوقف |") and "خسارة" in l for l in lines), "stop line carries the % risk")
+    ok(sum(1 for l in lines if l.startswith("🎯 هدف")) == 4, "four target lines")
+    ok(any(l.startswith("📈 VWAP |") for l in lines), "vwap line")
+    ok(any(l.startswith("🔴 مقاومة قريبة |") for l in lines), "resistance line")
+    ok(any(l.startswith("⚖️") for l in lines), "the card says which way the stop leaned")
+    ok(any(l.startswith("📝 ليه المنطقة هنا |") for l in lines), "the why line")
+    ok(lines[-1].startswith("⏰ الوقت |"), "time last")
+
+    # a real level just under a rung is named, and the rung stays
+    prior = [{"t": t0 - timedelta(days=1), "o": 100, "h": 104.6, "l": 99, "c": 100, "v": 1000}]
+    plan2 = planmod.build_plan("TEST", bars, [prior], 101.5, cfg, now)
+    noted = [note for _, _, note in plan2.targets]
+    ok(any("مقاومة على" in n for n in noted), f"resistance under a rung is named ({noted})")
+    ok(len(plan2.targets) == 4, "naming a level does not drop the rung")
+
+    ok(planmod.build_plan("TEST", bars, [], 100.0, cfg, now) is None,
+       "no card while the price is back inside the base")
+
+
 # ------------------------------------------------------------- block digest ---
 def test_digest():
     print("block digest")
@@ -740,6 +811,7 @@ if __name__ == "__main__":
     test_digest()
     test_followups()
     test_pop_alert()
+    test_plan_card()
     test_run_deadline()
     test_volbuild()
     test_stale_bar_guard()

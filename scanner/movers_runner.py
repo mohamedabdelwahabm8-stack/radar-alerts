@@ -34,6 +34,7 @@ from .movers import (
     record_alert,
     should_alert,
 )
+from .plan import format_plan, plan_from_bars
 from .providers import AlpacaProvider, FixtureProvider
 from .providers.base import ProviderError
 from .telegram import Telegram, TelegramError
@@ -255,6 +256,35 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
                          level=move_step(mover.pct, cfg))
         state["warmed"] = True
         digest_sent = 1 if ok_sent else 0
+        if cfg.get("plan_card", True) and baseline:
+            try:
+                # the strongest few, because the biggest runner of the day is
+                # often too extended to have a base worth planning around
+                ranked = sorted(baseline, key=lambda m: -m.pct)[:5]
+                syms = [m.symbol for m in ranked]
+                try:
+                    bars = provider.fetch_bars(syms, count=cfg["bars_count"] * 2, feed=feed)
+                except TypeError:
+                    bars = provider.fetch_bars(syms, count=cfg["bars_count"] * 2)
+                plan = None
+                top = None
+                for cand in ranked:
+                    plan = plan_from_bars(cand.symbol, (bars or {}).get(cand.symbol) or [],
+                                          cand.price, cfg, now, liquidity=cand.dollar_volume)
+                    if plan is not None:
+                        top = cand
+                        break
+                if plan is not None:
+                    card = format_plan(plan, cfg)
+                    if dry_run or tg is None:
+                        print(card)
+                        log.info("plan card for %s rendered", top.symbol)
+                    else:
+                        tg.send_message(card)
+                        log.info("plan card for %s sent", top.symbol)
+                    log_alert(cfg, plan, card, True)
+            except Exception as exc:  # a card is context, never a reason to fail the pass
+                log.warning("plan card unavailable (%s)", exc)
         log.info("digest: %d symbols already past %.1f%% sent as one message (ok=%s)",
                  len(baseline), cfg["move_pct"], ok_sent)
     elif cfg.get("warmup_quiet") and not state.get("warmed") and rows:
