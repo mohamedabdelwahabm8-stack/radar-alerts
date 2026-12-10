@@ -213,6 +213,80 @@ class AlpacaProvider:
                 rows.extend([row])
         return rows
 
+    TRADING = "https://paper-api.alpaca.markets"
+    MAJOR_VENUES = ("NYSE", "NASDAQ", "AMEX", "ARCA", "BATS")
+
+    def all_symbols(self) -> list[str]:
+        """Every tradable US equity on a major venue, fetched once per process."""
+        cached = getattr(self, "_all_symbols", None)
+        if cached:
+            return cached
+        r = self.s.get(self.TRADING + "/v2/assets",
+                       params={"status": "active", "asset_class": "us_equity"}, timeout=30)
+        if r.status_code >= 400:
+            raise ProviderError(f"Alpaca assets HTTP {r.status_code}: {r.text[:160]}")
+        out = [str(a.get("symbol") or "").upper() for a in r.json()
+               if a.get("tradable") and a.get("exchange") in self.MAJOR_VENUES]
+        out = [s for s in out if s]
+        self._all_symbols = out
+        return out
+
+    def prev_closes(self, symbols: list[str], batch: int = 500, days: int = 10) -> dict[str, float]:
+        """The last close before today, per symbol, from the consolidated tape."""
+        start = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        today = datetime.now(NY).date()
+        out: dict[str, float] = {}
+        for i in range(0, len(symbols), batch):
+            body = self._get("/v2/stocks/bars", {
+                "symbols": ",".join(symbols[i:i + batch]),
+                "timeframe": "1Day", "start": start, "limit": 10000,
+                "feed": self._bars_feed(self.prev_close_feed), "adjustment": "split",
+            })
+            for sym, rows in (body.get("bars") or {}).items():
+                before = [r for r in rows
+                          if datetime.fromisoformat(r["t"].replace("Z", "+00:00")).astimezone(NY).date() < today]
+                if before:
+                    out[sym.upper()] = float(before[-1]["c"])
+        return out
+
+    def wide_day_moves(self, prev: dict[str, float], threshold_pct: float,
+                       symbols: list[str] | None = None, batch: int = 500,
+                       feed: str | None = None, lookback_minutes: int = 15) -> dict[str, float]:
+        """Day move for every name, from its latest 5-minute bar.
+
+        The screener only ranks the 100 busiest names by volume and by trade
+        count, so a 5% move on a quieter name is invisible to it (SKYD, MOBX and
+        TOPP on Dec 10 all moved without a single snapshot poll seeing them).
+        This walks the whole tradable list instead. A batch that fails is
+        skipped: one bad request must not cost the scan.
+        """
+        syms = symbols if symbols is not None else self.all_symbols()
+        start = (datetime.now(timezone.utc) - timedelta(minutes=lookback_minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        found: dict[str, float] = {}
+        for i in range(0, len(syms), batch):
+            chunk = [s for s in syms[i:i + batch] if s in prev]
+            if not chunk:
+                continue
+            try:
+                body = self._get("/v2/stocks/bars", {
+                    "symbols": ",".join(chunk), "timeframe": "5Min", "start": start,
+                    "limit": 10000, "feed": self._bars_feed(feed or self.feed),
+                    "adjustment": "split",
+                })
+            except ProviderError:
+                continue
+            for sym, rows in (body.get("bars") or {}).items():
+                if not rows:
+                    continue
+                close = max(rows, key=lambda r: r["t"])["c"]
+                pc = prev.get(sym.upper())
+                if not pc:
+                    continue
+                pct = (close / pc - 1) * 100
+                if pct >= threshold_pct:
+                    found[sym.upper()] = round(pct, 2)
+        return found
+
     def minute_volume(self, symbols: list[str], now=None) -> dict[str, float]:
         # Recent 1-minute bars come back roughly an hour late on the free plan,
         # so the runner derives this from snapshot deltas instead (volbuild).
