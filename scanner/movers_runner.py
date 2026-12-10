@@ -10,12 +10,14 @@ next session.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import logging
 import os
 import sys
 import time
-from datetime import datetime, timedelta
+import urllib.request
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from . import market_calendar as cal
@@ -89,6 +91,68 @@ def save_state(cfg: dict, state: dict) -> None:
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(state, fh, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
+
+
+def note_send(state: dict, now: datetime, kind: str) -> None:
+    """Count one delivered message: a per-day total plus the exact time.
+
+    Lives in the state file, so the count survives a crash, carries into the
+    next block, and can be read from GitHub between blocks instead of only from
+    the log at the end of a run.
+    """
+    t = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
+    day = t.astimezone(NY).date().isoformat()
+    counter = state.get("sends") or {}
+    if counter.get("date") != day:
+        counter = {"date": day, "count": 0}
+    counter["count"] = int(counter.get("count") or 0) + 1
+    counter["last_at"] = t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    counter["last_at_et"] = t.astimezone(NY).strftime("%Y-%m-%dT%H:%M:%S%z")
+    counter["last_kind"] = kind
+    state["sends"] = counter
+
+
+def push_state_to_github(cfg: dict, state: dict, now: datetime) -> None:
+    """Put the state file on GitHub every few minutes while a block runs.
+
+    The end-of-run commit still happens; this only makes the sent counter
+    readable mid-block. A failure here must never stop the alerts.
+    """
+    token = os.environ.get("GITHUB_TOKEN")
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    if not token or not repo:
+        return
+    t = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
+    every = float(cfg.get("state_push_seconds", 300))
+    last = state.get("state_push_at")
+    if last:
+        try:
+            if (t - datetime.fromisoformat(last)).total_seconds() < every:
+                return
+        except ValueError:
+            pass
+    api = f"https://api.github.com/repos/{repo}/contents/state/movers.json"
+    head = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "radar-alerts-bot",
+    }
+    sends = state.get("sends") or {}
+    try:
+        sha = json.load(urllib.request.urlopen(urllib.request.Request(api, headers=head), timeout=20)).get("sha")
+        body = {
+            "message": "sent counter %s today, last %s" % (sends.get("count", 0), sends.get("last_at") or "-"),
+            "content": base64.b64encode(json.dumps(state, ensure_ascii=False, indent=2).encode()).decode(),
+            "branch": os.environ.get("GITHUB_REF_NAME") or "main",
+        }
+        if sha:
+            body["sha"] = sha
+        req = urllib.request.Request(api, data=json.dumps(body).encode(), method="PUT", headers=head)
+        urllib.request.urlopen(req, timeout=30)
+        state["state_push_at"] = t.isoformat()
+        log.info("state pushed to GitHub: %s sent today", sends.get("count", 0))
+    except Exception as exc:  # a failed push is not a reason to stop alerting
+        log.warning("state push failed (%s)", exc)
 
 
 def log_alert(cfg: dict, mover, line: str, sent: bool) -> None:
@@ -279,6 +343,7 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
                 try:
                     tg.send_message(text)
                     ok_sent = True
+                    note_send(state, now, "digest")
                 except TelegramError as exc:
                     log.error("telegram failed (digest): %s", exc)
             for mover in baseline:
@@ -322,6 +387,7 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
                         log.info("plan card for %s rendered", top.symbol)
                     else:
                         tg.send_message(card)
+                        note_send(state, now, "plan")
                         log.info("plan card for %s sent", top.symbol)
                     log_alert(cfg, plan, card, True)
             except Exception as exc:  # a card is context, never a reason to fail the pass
@@ -419,6 +485,7 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
             try:
                 tg.send_message(line)
                 ok = True
+                note_send(state, now, "alert")
                 time.sleep(gap)
             except TelegramError as exc:
                 log.error("telegram failed: %s", exc)
@@ -450,6 +517,7 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
             try:
                 tg.send_message(line)
                 ok = True
+                note_send(state, now, "pop")
                 time.sleep(gap)
             except TelegramError as exc:
                 log.error("telegram failed: %s", exc)
@@ -462,6 +530,7 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
 
     sent += digest_sent
     save_state(cfg, state)
+    push_state_to_github(cfg, state, now)
     log.info("poll %s: %d symbols, %d snapshots, %d spikes, %d alert(s)",
              now.strftime("%H:%M"), len(symbols), len(rows), len(spikes), sent)
     return sent
