@@ -1,16 +1,13 @@
 name: radar-alerts
 
-# Covers 04:00-20:00 ET on trading days. Times are UTC, so the two DST ends of
-# the year are both inside the span; the bot itself knows the ET windows and
-# idles outside them.
-#   08:00 UTC -> 03:00/04:00 ET   (first block)
-#   13:40 UTC -> 08:40/09:40 ET
-#   19:20 UTC -> 14:20/15:20 ET, runs to 01:00 UTC (20:00/21:00 ET)
+# Covers 04:00-20:00 ET on trading days. The blocks are started by the agent's
+# own wakes (workflow_dispatch), not by GitHub cron: a cron slot can fire an
+# hour late and the queued run then waits behind it, which costs more than it
+# saves. The bot itself knows the ET windows and idles outside them.
+#   block 1: 08:00 UTC (03:00/04:00 ET)
+#   block 2: 13:33 UTC dispatch, takes over as block 1 ends
+#   block 3: 19:13 UTC dispatch, 340 minutes, reaches 01:00 UTC (20:00 ET)
 on:
-  schedule:
-    - cron: "0 8 * * 1-5"
-    - cron: "40 13 * * 1-5"
-    - cron: "20 19 * * 1-5"
   push:
     branches: [main]
     paths-ignore: ["state/**"]      # the state commit must not start a new run
@@ -48,7 +45,7 @@ jobs:
           APCA_API_SECRET_KEY: ${{ secrets.APCA_API_SECRET_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python -m scanner.movers_runner --config config.movers.json --run-for-minutes ${{ github.event.inputs.run_minutes || (github.event_name == 'push' && '10' || (github.event.schedule == '20 19 * * 1-5' && '340' || '335')) }}
+        run: python -m scanner.movers_runner --config config.movers.json --run-for-minutes ${{ github.event.inputs.run_minutes || (github.event_name == 'push' && '10' || '335')) }}
 
       - name: Keep the audit log
         if: always()
