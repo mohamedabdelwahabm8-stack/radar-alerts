@@ -45,6 +45,9 @@ jobs:
           APCA_API_SECRET_KEY: ${{ secrets.APCA_API_SECRET_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # lets the bot publish its sent counter mid-run; not a secret of his
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: python -m scanner.movers_runner --config config.movers.json --run-for-minutes ${{ github.event.inputs.run_minutes || '335' }}
 
       - name: Keep the audit log
