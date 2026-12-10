@@ -47,6 +47,12 @@ class AlpacaProvider:
         self.s = requests.Session()
         self.s.headers.update({"APCA-API-KEY-ID": key_id, "APCA-API-SECRET-KEY": secret})
 
+    @staticmethod
+    def _bars_feed(feed: str | None) -> str:
+        """The bars endpoint does not accept "delayed_sip" (HTTP 400); it calls
+        that feed "sip" and serves it 15 minutes behind on the free plan."""
+        return "sip" if feed == "delayed_sip" else (feed or "iex")
+
     def _get(self, path: str, params: dict, tries: int = 3) -> dict:
         for attempt in range(tries):
             r = self.s.get(DATA + path, params=params, timeout=20)
@@ -70,7 +76,7 @@ class AlpacaProvider:
                 "timeframe": "5Min",
                 "start": start,
                 "limit": 10000,
-                "feed": feed or self.feed,
+                "feed": self._bars_feed(feed or self.feed),
                 "adjustment": "split",
                 "sort": "asc",
             }
@@ -227,7 +233,7 @@ class AlpacaProvider:
                     "timeframe": "1Min",
                     "start": start,
                     "limit": 1000,
-                    "feed": self.feed,
+                    "feed": self._bars_feed(self.feed),
                     "adjustment": "split",
                     "sort": "asc",
                 },

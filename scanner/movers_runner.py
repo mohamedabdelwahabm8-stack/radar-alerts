@@ -492,7 +492,9 @@ def loop(cfg, provider, tg, run_for_minutes: float | None = None) -> None:
             nxt = cal.next_open(now)
             sleep = min(1800, max(30, (nxt - now).total_seconds()))
             if deadline:
-                sleep = min(sleep, max(5, (deadline - now).total_seconds()))
+                # never idle past the run window: a closed market plus a deadline
+                # means exit, not a nap
+                sleep = min(sleep, max(0.5, (deadline - now).total_seconds()))
             log.info("outside the trading windows; next open %s NY", nxt.strftime("%Y-%m-%d %H:%M"))
             time.sleep(sleep)
             continue
