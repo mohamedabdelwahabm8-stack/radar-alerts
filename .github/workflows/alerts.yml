@@ -48,7 +48,7 @@ jobs:
           APCA_API_SECRET_KEY: ${{ secrets.APCA_API_SECRET_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python -m scanner.movers_runner --config config.movers.json --run-for-minutes ${{ github.event.inputs.run_minutes || (github.event_name == 'push' && '10' || '335') }}
+        run: python -m scanner.movers_runner --config config.movers.json --run-for-minutes ${{ github.event.inputs.run_minutes || (github.event_name == 'push' && '10' || (github.event.schedule == '20 19 * * 1-5' && '340' || '335')) }}
 
       - name: Keep the audit log
         if: always()
