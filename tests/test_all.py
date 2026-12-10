@@ -995,4 +995,34 @@ if __name__ == "__main__":
     ok(any(k.startswith("move:") for k in wstate["alerted"]),
        "the block-start alert is remembered so it does not repeat every poll")
 
+    # --- the previous close must be yesterday's session, nothing older -----
+    from scanner.providers.alpaca import AlpacaProvider, _prev_session
+    from datetime import date as _date
+    ok(_prev_session(_date(2026, 12, 10)) == _date(2026, 12, 9),
+       "the session before Thursday Dec 10 is Wednesday Dec 9")
+    ok(_prev_session(_date(2026, 12, 14)) == _date(2026, 12, 11),
+       "the session before Monday Dec 14 is Friday Dec 11, not Sunday")
+    prov = AlpacaProvider("k", "s")
+    premkt = datetime(2026, 12, 10, 8, 45, tzinfo=NY)
+    row = {"symbol": "XHG", "bid": 7.35, "ask": 7.45, "last_trade_price": 7.40,
+           "last_trade_ts": "2026-12-10T13:45:00Z"}
+    snap = {"prevDailyBar": {"t": "2026-12-08T21:00:00Z", "c": 3.21},
+            "dailyBar": {"t": "2026-12-09T21:00:00Z", "c": 7.92},
+            "latestTrade": {"p": 7.40, "t": "2026-12-10T13:45:00Z"}}
+    prov._apply_consolidated(row, snap, premkt)
+    ok(row["prev_close"] == 7.92,
+       "before the bell the previous close is yesterday's session, not the one before it")
+    row2 = {"symbol": "XHG", "bid": 9.1, "ask": 9.2, "last_trade_price": 9.15,
+            "last_trade_ts": "2026-12-10T16:00:00Z"}
+    snap2 = {"prevDailyBar": {"t": "2026-12-09T21:00:00Z", "c": 7.92},
+             "dailyBar": {"t": "2026-12-10T15:00:00Z", "c": 9.0},
+             "latestTrade": {"p": 9.15, "t": "2026-12-10T16:00:00Z"}}
+    prov._apply_consolidated(row2, snap2, datetime(2026, 12, 10, 11, 0, tzinfo=NY))
+    ok(row2["prev_close"] == 7.92, "during the session the previous close is still yesterday's")
+    row3 = {"symbol": "XHG", "bid": 7.35, "ask": 7.45, "last_trade_price": 7.40,
+            "last_trade_ts": "2026-12-10T13:45:00Z"}
+    prov._apply_consolidated(row3, {"prevDailyBar": {"t": "2026-12-08T21:00:00Z", "c": 3.21}}, premkt)
+    ok(row3["prev_close"] is None and row3["prev_close_src"] == "stale",
+       "a close from two sessions back is refused, not used as a denominator")
+
     print(f"\n{checks} checks passed")
