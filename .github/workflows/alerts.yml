@@ -28,7 +28,7 @@ permissions:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 350          # hard cap is 360; stop early to commit state
+    timeout-minutes: 355          # hard cap is 360; the 345-minute block still leaves room to commit state
     steps:
       - uses: actions/checkout@v4
 
