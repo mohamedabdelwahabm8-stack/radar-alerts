@@ -228,6 +228,65 @@ def feed_for(cfg: dict, now: datetime) -> str | None:
     return cfg.get("feed_extended") or cfg.get("feed_regular") or None
 
 
+def wide_scan_merge(cfg: dict, provider, state: dict, now: datetime) -> list[str]:
+    """Keep every US equity that is already moving in the watch set.
+
+    The screener ranks only the 100 busiest names by volume and by trade count,
+    so a 5% move on a quieter name never reaches the snapshot poll at all: on
+    Dec 10 SKYD traded above +5% for twelve minutes, MOBX and TOPP crossed
+    before their turnover passed the liquidity floor, and none of the three was
+    ever polled. This walks the whole tradable list instead and keeps whatever
+    is at or above the trigger, so the normal rules see those names live.
+    """
+    watch = state.get("watch") or {}
+    if not cfg.get("wide_scan", True):
+        return list(watch)
+    every = float(cfg.get("wide_scan_minutes", 5))
+    stamp = state.get("wide_scan_at")
+    if stamp:
+        try:
+            if (now - datetime.fromisoformat(stamp)).total_seconds() < every * 60:
+                return list(watch)
+        except ValueError:
+            pass
+    try:
+        symbols = provider.all_symbols()
+    except (ProviderError, AttributeError) as exc:
+        log.warning("wide scan skipped, symbol list unavailable (%s)", exc)
+        return list(watch)
+    if not symbols:
+        return list(watch)
+    prev = getattr(provider, "_prev_close_cache", None)
+    if not prev:
+        try:
+            prev = provider.prev_closes(symbols)
+        except (ProviderError, AttributeError) as exc:
+            log.warning("wide scan skipped, no previous closes (%s)", exc)
+            return list(watch)
+        provider._prev_close_cache = prev
+    threshold = float(cfg.get("wide_scan_threshold_pct", 4.0))
+    try:
+        hits = provider.wide_day_moves(prev, threshold, symbols=symbols,
+                                       batch=int(cfg.get("wide_scan_batch", 500)))
+    except (ProviderError, AttributeError) as exc:
+        log.warning("wide scan failed (%s)", exc)
+        return list(watch)
+    added = 0
+    for sym, pct in hits.items():
+        if sym not in watch:
+            added += 1
+        watch[sym] = pct
+    cap = int(cfg.get("watch_max", 250))
+    if len(watch) > cap:
+        for sym, _ in sorted(watch.items(), key=lambda kv: -float(kv[1]))[cap:]:
+            watch.pop(sym, None)
+    state["watch"] = watch
+    state["wide_scan_at"] = now.isoformat()
+    log.info("wide scan: %d symbol(s) scanned, %d new, %d watched",
+             len(symbols), added, len(watch))
+    return list(watch)
+
+
 def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
              digest: bool = False) -> int:
     now = now or datetime.now(NY)
@@ -235,6 +294,9 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
     feed = feed_for(cfg, now)
     state = load_state(cfg, today)
     symbols = universe.get(provider)
+    watched = wide_scan_merge(cfg, provider, state, now)
+    if watched:
+        symbols = list(dict.fromkeys(list(symbols) + watched))
     if not symbols:
         log.warning("empty universe, nothing to poll")
         return 0
@@ -266,7 +328,11 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
         digest_due = bool(digest and rows)
         send_digest = bool(cfg.get("baseline_digest", True))
         rearm_below = float(cfg.get("rearm_below_pct", 4.5))
-        warmup = cfg.get("warmup_quiet") and not state.get("warmed") and not digest_due
+        # A name already past the line when a block starts must alert once, not
+        # be filed away as baseline: with the list digest off there is nothing
+        # else that would ever tell him about it (MOBX, Dec 10, +16% and silent).
+        warmup = (cfg.get("warmup_quiet") and not state.get("warmed")
+                  and not digest_due and send_digest)
         # individual alerts are held back on the block-start pass only when the
         # digest is going out, because those names are in it
         if cfg["enable_move_alerts"] and not warmup and not (digest_due and send_digest):
@@ -395,7 +461,7 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
         if send_digest:
             log.info("digest: %d symbols already past %.1f%% sent as one message (ok=%s)",
                      len(baseline), cfg["move_pct"], ok_sent)
-    elif cfg.get("warmup_quiet") and not state.get("warmed") and rows:
+    elif cfg.get("warmup_quiet") and not state.get("warmed") and rows and send_digest:
         # Everything already past the threshold at startup is old news, not a
         # move we watched happen. Record it so only new crossings alert.
         baseline = find_movers(rows, cfg, now)
