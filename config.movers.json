@@ -34,5 +34,10 @@
   "spread_max_pct": 3.0,
   "max_last_trade_age_minutes": 10.0,
   "stale_prev_close_max_days": 4,
-  "plan_candidates": 25
+  "plan_candidates": 25,
+  "wide_scan": true,
+  "wide_scan_minutes": 5,
+  "wide_scan_threshold_pct": 4.0,
+  "wide_scan_batch": 500,
+  "watch_max": 250
 }
