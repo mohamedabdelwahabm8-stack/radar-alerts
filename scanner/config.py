@@ -104,6 +104,13 @@ MOVERS_DEFAULTS: dict = {
     "poll_seconds": 60,
     "universe_size": 300,
     "universe_refresh_minutes": 15,
+    # The screener only ranks the 100 busiest names. This walks every tradable
+    # US equity every few minutes so a 5% move on a quieter name is not missed.
+    "wide_scan": True,
+    "wide_scan_minutes": 5,
+    "wide_scan_threshold_pct": 4.0,
+    "wide_scan_batch": 500,
+    "watch_max": 250,
     "snapshot_batch": 100,              # symbols per snapshot request
     "prev_close_feed": "delayed_sip",   # previous close comes from the consolidated tape
     "spread_max_pct": 3.0,              # a wider IEX spread is not a usable price
