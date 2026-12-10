@@ -13,11 +13,22 @@ from zoneinfo import ZoneInfo
 import requests
 
 from .base import ProviderError, normalize_bars
+from .. import market_calendar as cal
 from ..movers import parse_snapshot_rows, parse_ts
 
 NY = ZoneInfo("America/New_York")
 
 DATA = "https://data.alpaca.markets"
+
+
+def _prev_session(day):
+    """The last trading session strictly before day."""
+    d = day - timedelta(days=1)
+    for _ in range(14):
+        if cal.session_bounds(d) is not None:
+            return d
+        d -= timedelta(days=1)
+    return d
 
 
 class AlpacaProvider:
@@ -40,6 +51,7 @@ class AlpacaProvider:
         self.max_last_trade_age_minutes = float(max_last_trade_age_minutes)
         self.stale_prev_close_max_days = int(stale_prev_close_max_days)
         self.dropped_stale_prev_close = 0   # symbols skipped for want of a fresh close
+        self.dropped_symbols: list[str] = []  # names of those, for the log
         self.priced_from_consolidated = 0   # symbols whose mark came from the delayed tape
         # consolidated (all-exchange) volume per symbol, taken from the screener.
         # Snapshot volume is IEX only, so this is what the liquidity figures use.
@@ -121,12 +133,18 @@ class AlpacaProvider:
         return out
 
     def _fresh_prev_bar(self, prev_t: datetime | None, now: datetime) -> bool:
-        """True when prev_t is the last session before today, not an old one."""
+        """True only for the immediately preceding session.
+
+        A close that is merely recent is not good enough: before the opening
+        bell Alpaca's snapshot still calls the day before yesterday
+        "prevDailyBar", so every pre-market alert on Dec 10 was measured from
+        the Dec 8 close (XHG shown at +130% while it was -6.6% against the real
+        Dec 9 close). Two sessions back is now a rejection, not a pass.
+        """
         if prev_t is None:
             return False
-        today = now.astimezone(NY).date()
         day = prev_t.astimezone(NY).date()
-        return day < today and (today - day).days <= self.stale_prev_close_max_days
+        return day == _prev_session(now.astimezone(NY).date())
 
     def _apply_consolidated(self, row: dict, snap: dict | None, now: datetime) -> dict:
         """Set the previous close and pick a mark that can be trusted.
@@ -140,12 +158,23 @@ class AlpacaProvider:
         """
         snap = snap or {}
         prev = snap.get("prevDailyBar") or {}
-        prev_close = float(prev.get("c") or 0.0)
         prev_t = parse_ts(prev.get("t"))
-        if prev_close > 0 and self._fresh_prev_bar(prev_t, now):
-            row["prev_close"] = prev_close
+        # Before the bell the session bar Alpaca calls "dailyBar" is yesterday's
+        # completed session and "prevDailyBar" is the one before it; during the
+        # session it is the other way round. Take whichever bar really is the
+        # previous session, and nothing else.
+        want = _prev_session(now.astimezone(NY).date())
+        best = None
+        for bar in (prev, snap.get("dailyBar") or {}):
+            close = float(bar.get("c") or 0.0)
+            stamp = parse_ts(bar.get("t"))
+            if close > 0 and stamp is not None and stamp.astimezone(NY).date() == want:
+                if best is None or stamp > best[0]:
+                    best = (stamp, close)
+        if best is not None:
+            row["prev_close"] = best[1]
             row["prev_close_src"] = "consolidated"
-            row["prev_close_date"] = prev_t.astimezone(NY).date().isoformat()
+            row["prev_close_date"] = want.isoformat()
         else:
             row["prev_close"] = None
             row["prev_close_src"] = "stale"
@@ -201,8 +230,11 @@ class AlpacaProvider:
                 symbol = row["symbol"]
                 self._apply_consolidated(row, consolidated.get(symbol), now)
                 if row.get("prev_close_src") != "consolidated":
-                    # no fresh previous close means no honest percentage: drop it
+                    # no previous-session close means no honest percentage: the
+                    # symbol is dropped and named in the log instead of alerting
                     self.dropped_stale_prev_close += 1
+                    self.dropped_symbols.append(
+                        f"{symbol} (close dated {row.get('prev_close_date') or 'unknown'})")
                     continue
                 consolidated_volume = self.consolidated_volume.get(symbol)
                 price = row.get("price") or 0.0
