@@ -6,7 +6,7 @@ name: radar-alerts
 # saves. The bot itself knows the ET windows and idles outside them.
 #   block 1: 08:00 UTC (03:00/04:00 ET)
 #   block 2: 13:33 UTC dispatch, takes over as block 1 ends
-#   block 3: 19:13 UTC dispatch, 340 minutes, reaches 01:00 UTC (20:00 ET)
+#   block 3: 19:05 UTC dispatch, 350 minutes, reaches 01:06 UTC (20:06 ET)
 # Only the agent dispatches. A push trigger used to sit here, and a push run
 # could hold the single queue slot ahead of a block dispatch, which is the same
 # failure the cron triggers had.
@@ -28,7 +28,7 @@ permissions:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 355          # hard cap is 360; the 345-minute block still leaves room to commit state
+    timeout-minutes: 358          # hard cap is 360; the 350-minute block still leaves room to commit state
     steps:
       - uses: actions/checkout@v4
 
