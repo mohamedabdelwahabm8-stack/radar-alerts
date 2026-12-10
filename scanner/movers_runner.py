@@ -314,7 +314,9 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
             rows = provider.snapshot_rows(symbols, batch=cfg["snapshot_batch"])
         dropped_now = getattr(provider, "dropped_stale_prev_close", 0) - dropped_before
         if dropped_now:
-            log.info("dropped %d symbols with no fresh consolidated previous close", dropped_now)
+            names = list(getattr(provider, "dropped_symbols", [])[-dropped_now:])
+            log.warning("refused %d alert(s): no previous-session close to measure against: %s",
+                        dropped_now, ", ".join(names[:12]) + (" ..." if len(names) > 12 else ""))
         delayed_now = getattr(provider, "priced_from_consolidated", 0) - delayed_before
         if delayed_now:
             log.info("%d marks taken from the delayed consolidated tape (wide or stale IEX quote)",
