@@ -13,7 +13,7 @@ sys.path.insert(0, ROOT)
 
 from scanner import card, indicators as ind, market_calendar as cal, movers, strategy
 from scanner.config import load, load_movers
-from scanner.movers_runner import Universe, last_closed_bar, run_pass
+from scanner.movers_runner import Universe, last_closed_bar, run_pass, wide_scan_merge
 import scanner.movers_runner as mr
 from scanner.providers.base import split_sessions
 from scanner.providers.fixture import FixtureProvider
@@ -936,4 +936,63 @@ if __name__ == "__main__":
     test_volbuild()
     test_stale_bar_guard()
     test_alpaca_provider()
+    # --- the wide scan: every US equity, not just the screener's 100 ------
+    class _WideProvider:
+        name = "wide"
+        def __init__(self, hits):
+            self.hits = hits
+            self.scans = 0
+        def all_symbols(self):
+            return ["AAA", "BBB", "CCC"]
+        def prev_closes(self, symbols, batch=500, days=10):
+            return {s: 10.0 for s in symbols}
+        def wide_day_moves(self, prev, threshold_pct, symbols=None, batch=500, feed=None,
+                           lookback_minutes=15):
+            self.scans += 1
+            return dict(self.hits)
+
+    wide_cfg = dict(CFG)
+    wide_cfg.update({"wide_scan": True, "wide_scan_minutes": 5, "watch_max": 250})
+    wst = {"date": "2026-12-10", "alerted": {}}
+    wp = _WideProvider({"SKYD": 6.0, "TOPP": 7.5})
+    t1 = datetime(2026, 12, 10, 14, 33, tzinfo=NY)
+    got = wide_scan_merge(wide_cfg, wp, wst, t1)
+    ok(sorted(got) == ["SKYD", "TOPP"], "wide scan watches a mover the screener never listed")
+    ok(wst["watch"]["SKYD"] == 6.0, "wide scan keeps the day move with the name")
+    wp2 = _WideProvider({})
+    got2 = wide_scan_merge(wide_cfg, wp2, wst, datetime(2026, 12, 10, 14, 34, tzinfo=NY))
+    ok(sorted(got2) == ["SKYD", "TOPP"] and wp2.scans == 0,
+       "wide scan does not rescan inside its cadence")
+    wide_scan_merge(wide_cfg, wp2, wst, datetime(2026, 12, 10, 14, 39, tzinfo=NY))
+    ok(wp2.scans == 1, "wide scan runs again once the cadence has passed")
+    capped = dict(wide_cfg); capped["watch_max"] = 2
+    got4 = wide_scan_merge(capped, _WideProvider({"A": 1.0, "B": 9.0, "C": 5.0}),
+                           {"date": "2026-12-10", "alerted": {}}, t1)
+    ok(len(got4) == 2 and "B" in got4 and "A" not in got4,
+       "watch set keeps the strongest names when it hits the cap")
+    off = dict(wide_cfg); off["wide_scan"] = False
+    ok(wide_scan_merge(off, _WideProvider({"X": 9.0}), {"date": "d", "alerted": {}}, t1) == [],
+       "wide scan can be switched off")
+
+    # --- a name already past the line at block start still alerts ---------
+    wcfg = load_movers(None)
+    wcfg.update({"baseline_digest": False, "warmup_quiet": True, "plan_card": False,
+                 "max_alerts_per_poll": 20, "send_gap_seconds": 0})
+    wtmp = tempfile.mkdtemp()
+    wcfg["state_dir"] = wtmp
+    with open(os.path.join(ROOT, "fixtures", "snapshots_demo.json"), encoding="utf-8") as fh:
+        wdata = json.load(fh)
+    for row in wdata["snapshots"]:
+        row["price"] = f"{float(row['pre_close']) * 1.07:.4f}"
+        row["turnover"] = "5000000"
+    wpath = os.path.join(wtmp, "start.json")
+    with open(wpath, "w", encoding="utf-8") as fh:
+        json.dump(wdata, fh)
+    wnow = datetime(2026, 12, 9, 11, 45, tzinfo=NY)
+    wsent = run_pass(wcfg, FixtureProvider(wpath), None, Universe(wcfg), dry_run=True, now=wnow)
+    ok(wsent > 0, f"a name already past 5% at block start alerts, it is not filed as baseline ({wsent})")
+    wstate = _read_state(wtmp)
+    ok(any(k.startswith("move:") for k in wstate["alerted"]),
+       "the block-start alert is remembered so it does not repeat every poll")
+
     print(f"\n{checks} checks passed")
