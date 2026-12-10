@@ -43,6 +43,16 @@ class FixtureProvider:
     def movers_universe(self, size: int = 300) -> list[str]:
         return [r["symbol"] for r in self.snapshot_rows()][:size] or [self.symbol]
 
+    def all_symbols(self) -> list[str]:
+        return [r["symbol"] for r in self.snapshot_rows()] or [self.symbol]
+
+    def prev_closes(self, symbols, batch: int = 500, days: int = 10) -> dict[str, float]:
+        return {s: 1.0 for s in (symbols or [])}
+
+    def wide_day_moves(self, prev, threshold_pct, symbols=None, batch: int = 500,
+                       feed=None, lookback_minutes: int = 15) -> dict[str, float]:
+        return {}
+
     def minute_volume(self, symbols=None, now=None) -> dict[str, float]:
         out = {}
         for row in self.data.get("snapshots") or []:
