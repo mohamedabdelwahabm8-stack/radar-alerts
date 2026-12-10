@@ -7,10 +7,10 @@ name: radar-alerts
 #   block 1: 08:00 UTC (03:00/04:00 ET)
 #   block 2: 13:33 UTC dispatch, takes over as block 1 ends
 #   block 3: 19:13 UTC dispatch, 340 minutes, reaches 01:00 UTC (20:00 ET)
+# Only the agent dispatches. A push trigger used to sit here, and a push run
+# could hold the single queue slot ahead of a block dispatch, which is the same
+# failure the cron triggers had.
 on:
-  push:
-    branches: [main]
-    paths-ignore: ["state/**"]      # the state commit must not start a new run
   workflow_dispatch:
     inputs:
       run_minutes:
@@ -45,7 +45,7 @@ jobs:
           APCA_API_SECRET_KEY: ${{ secrets.APCA_API_SECRET_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python -m scanner.movers_runner --config config.movers.json --run-for-minutes ${{ github.event.inputs.run_minutes || (github.event_name == 'push' && '10' || '335')) }}
+        run: python -m scanner.movers_runner --config config.movers.json --run-for-minutes ${{ github.event.inputs.run_minutes || '335' }}
 
       - name: Keep the audit log
         if: always()
