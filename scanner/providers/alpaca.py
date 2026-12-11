@@ -283,7 +283,7 @@ class AlpacaProvider:
 
     def wide_day_moves(self, prev: dict[str, float], threshold_pct: float,
                        symbols: list[str] | None = None, batch: int = 500,
-                       feed: str | None = None, lookback_minutes: int = 15) -> dict[str, float]:
+                       feed: str | None = None, lookback_minutes: int = 30) -> dict[str, float]:
         """Day move for every name, from its latest 5-minute bar.
 
         The screener only ranks the 100 busiest names by volume and by trade
