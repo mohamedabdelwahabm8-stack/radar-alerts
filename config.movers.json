@@ -1,7 +1,7 @@
 {
   "provider": "alpaca",
   "move_pct": 5.0,
-  "min_dollar_volume": 1000000,
+  "min_dollar_volume": 5000000,
   "poll_seconds": 60,
   "universe_size": 300,
   "universe_refresh_minutes": 15,
