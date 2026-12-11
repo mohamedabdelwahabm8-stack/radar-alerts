@@ -266,8 +266,13 @@ def wide_scan_merge(cfg: dict, provider, state: dict, now: datetime) -> list[str
         provider._prev_close_cache = prev
     threshold = float(cfg.get("wide_scan_threshold_pct", 4.0))
     try:
+        # The bars endpoint serves only the "sip" feed on the free plan, and it
+        # serves it 15 minutes behind: asked for IEX it returns nothing, and a
+        # 15-minute window falls entirely inside the lag. Measured on Dec 11 at
+        # 04:38 ET: iex/15min gave 0 hits, sip/15min gave 0, sip/30min gave 42.
         hits = provider.wide_day_moves(prev, threshold, symbols=symbols,
-                                       batch=int(cfg.get("wide_scan_batch", 500)))
+                                       batch=int(cfg.get("wide_scan_batch", 500)),
+                                       feed="sip", lookback_minutes=30)
     except (ProviderError, AttributeError) as exc:
         log.warning("wide scan failed (%s)", exc)
         return list(watch)
