@@ -39,5 +39,7 @@
   "wide_scan_minutes": 5,
   "wide_scan_threshold_pct": 4.0,
   "wide_scan_batch": 500,
-  "watch_max": 250
+  "watch_max": 250,
+  "alert_cooldown_minutes": 0,
+  "alert_step_pct": 3.0
 }
