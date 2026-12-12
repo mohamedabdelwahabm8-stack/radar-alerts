@@ -35,6 +35,7 @@ from .movers import (
     new_state,
     record_alert,
     should_alert,
+    cooldown_gate,
 )
 from .plan import format_plan, plan_from_bars
 from .providers import AlpacaProvider, FixtureProvider
@@ -112,7 +113,7 @@ def note_send(state: dict, now: datetime, kind: str) -> None:
     state["sends"] = counter
 
 
-def push_state_to_github(cfg: dict, state: dict, now: datetime) -> None:
+def push_state_to_github(cfg: dict, state: dict, now: datetime, force: bool = False) -> None:
     """Put the state file on GitHub every few minutes while a block runs.
 
     The end-of-run commit still happens; this only makes the sent counter
@@ -125,7 +126,7 @@ def push_state_to_github(cfg: dict, state: dict, now: datetime) -> None:
     t = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
     every = float(cfg.get("state_push_seconds", 300))
     last = state.get("state_push_at")
-    if last:
+    if last and not force:
         try:
             if (t - datetime.fromisoformat(last)).total_seconds() < every:
                 return
@@ -153,6 +154,70 @@ def push_state_to_github(cfg: dict, state: dict, now: datetime) -> None:
         log.info("state pushed to GitHub: %s sent today", sends.get("count", 0))
     except Exception as exc:  # a failed push is not a reason to stop alerting
         log.warning("state push failed (%s)", exc)
+
+
+def fetch_state_from_github() -> dict | None:
+    """The state file as it stands on main, or None when it cannot be read."""
+    token = os.environ.get("GITHUB_TOKEN")
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    if not token or not repo:
+        return None
+    api = f"https://api.github.com/repos/{repo}/contents/state/movers.json"
+    head = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github.raw",
+        "User-Agent": "radar-alerts-bot",
+    }
+    try:
+        raw = urllib.request.urlopen(urllib.request.Request(api, headers=head), timeout=20).read()
+        return json.loads(raw) or None
+    except Exception as exc:
+        log.warning("could not read the state from GitHub (%s)", exc)
+        return None
+
+
+def merge_state(local: dict, remote: dict | None, today: str) -> dict:
+    """Take the newer of the two copies, entry by entry.
+
+    A block that starts seconds after the previous one stopped inherits a state
+    that is up to one push old: on Dec 11 that sent CAL and TWFG twice and left
+    three messages out of the sent counter.
+    """
+    if not remote or remote.get("date") != today:
+        return local
+    out = dict(local)
+    alerted = dict(local.get("alerted") or {})
+    for key, entry in (remote.get("alerted") or {}).items():
+        current = alerted.get(key)
+        if not current or str(entry.get("ts") or "") >= str(current.get("ts") or ""):
+            alerted[key] = entry
+    out["alerted"] = alerted
+    local_sends = local.get("sends") or {}
+    remote_sends = remote.get("sends") or {}
+    if int(remote_sends.get("count") or 0) > int(local_sends.get("count") or 0):
+        out["sends"] = remote_sends
+    for key in ("warmed", "last_bar", "bars_seeded_date", "wide_scan_at", "vol", "pop"):
+        if key in remote and key not in local:
+            out[key] = remote[key]
+    if remote.get("watch"):
+        out["watch"] = remote["watch"]
+    return out
+
+
+def freshen_state_at_startup(cfg: dict) -> None:
+    """Wait one poll, then start from the freshest state main has.
+
+    Only in a hosted run: locally there is no other block to race with.
+    """
+    if not os.environ.get("GITHUB_TOKEN") or not os.environ.get("GITHUB_REPOSITORY"):
+        return
+    time.sleep(min(60.0, float(cfg.get("poll_seconds", 60))))
+    today = datetime.now(NY).date().isoformat()
+    local = load_state(cfg, today)
+    merged = merge_state(local, fetch_state_from_github(), today)
+    save_state(cfg, merged)
+    log.info("state at startup: %d alerted, %s sent today",
+             len(merged.get("alerted") or {}), (merged.get("sends") or {}).get("count", 0))
 
 
 def log_alert(cfg: dict, mover, line: str, sent: bool) -> None:
@@ -367,6 +432,8 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
                     continue
                 if step is None:
                     continue
+                if not cooldown_gate(seen, mover.pct, now, cfg):
+                    continue  # the 45-minute repeat rule, when he has it switched on
                 if seen.get("armed"):
                     pending.setdefault(mover.symbol, {}).update({
                         "mover": mover,
@@ -624,11 +691,18 @@ def loop(cfg, provider, tg, run_for_minutes: float | None = None) -> None:
         "mover bot starting | provider=%s | move %.1f%% | volume %.1fx | min liquidity %s",
         provider.name, cfg["move_pct"], cfg["volume_spike_mult"], cfg["min_dollar_volume"],
     )
+    freshen_state_at_startup(cfg)
     first_pass = True
     while True:
         now = datetime.now(NY)
         if deadline and now >= deadline:
             log.info("run window finished (%s), exiting cleanly", now.strftime("%H:%M"))
+            # the next block reads this; do not leave the last poll unsaved
+            try:
+                push_state_to_github(cfg, load_state(cfg, now.astimezone(NY).date().isoformat()),
+                                     now, force=True)
+            except Exception as exc:
+                log.warning("final state push failed (%s)", exc)
             return
         if not cal.market_is_open(now, cfg.get("sessions")):
             nxt = cal.next_open(now)
