@@ -75,6 +75,8 @@ MOVERS_DEFAULTS: dict = {
     "baseline_digest": True,        # ... and sends that baseline as one digest message
     "digest_cap": 25,               # names listed per digest; the rest are counted
     "followup_step_pct": 10,        # repeat alert at every further 10% move
+    "alert_cooldown_minutes": 0,    # >0 = the 45-minute repeat rule instead of the ladder
+    "alert_step_pct": 3.0,          # ... and the move must extend by this much first
     "rearm_below_pct": 4.5,         # a name that falls under this can alert on a fresh cross
     "max_alerts_per_poll": 20,      # ceiling per poll; the rest go out on the next one
     "send_gap_seconds": 1.0,        # pacing between sends to the same chat
