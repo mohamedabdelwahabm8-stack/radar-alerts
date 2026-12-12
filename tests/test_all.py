@@ -1025,4 +1025,39 @@ if __name__ == "__main__":
     ok(row3["prev_close"] is None and row3["prev_close_src"] == "stale",
        "a close from two sessions back is refused, not used as a denominator")
 
+    # --- the 45-minute repeat rule (off until he turns it on) --------------
+    cool_cfg = dict(CFG)
+    cool_cfg.update({"alert_cooldown_minutes": 45, "alert_step_pct": 3.0})
+    seen = {"value": 10.0, "ts": datetime(2026, 12, 11, 10, 0, tzinfo=NY).isoformat()}
+    ok(movers.cooldown_gate(seen, 15.0, datetime(2026, 12, 11, 10, 20, tzinfo=NY), cool_cfg) is False,
+       "45-minute rule: a bigger move 20 minutes later stays quiet")
+    ok(movers.cooldown_gate(seen, 12.0, datetime(2026, 12, 11, 11, 0, tzinfo=NY), cool_cfg) is False,
+       "45-minute rule: an hour later still needs 3 points past the last alert")
+    ok(movers.cooldown_gate(seen, 13.5, datetime(2026, 12, 11, 11, 0, tzinfo=NY), cool_cfg) is True,
+       "45-minute rule: an hour later with 3 points more alerts")
+    ok(movers.cooldown_gate(seen, 50.0, datetime(2026, 12, 11, 10, 1, tzinfo=NY), dict(CFG)) is True,
+       "the rule is off by default, so the 10% ladder decides")
+    ok(movers.cooldown_gate(None, 50.0, datetime(2026, 12, 11, 10, 1, tzinfo=NY), cool_cfg) is True,
+       "a name with no previous alert is never held back")
+
+    # --- the state handoff between blocks ---------------------------------
+    today = "2026-12-11"
+    local = {"date": today,
+             "alerted": {"move:CAL": {"value": 5.07, "ts": "2026-12-11T13:21:21-05:00"}},
+             "sends": {"date": today, "count": 100}}
+    remote = {"date": today,
+              "alerted": {"move:CAL": {"value": 5.07, "ts": "2026-12-11T13:21:21-05:00"},
+                          "move:TWFG": {"value": 6.11, "ts": "2026-12-11T13:23:05-05:00"}},
+              "sends": {"date": today, "count": 103},
+              "watch": {"SKYD": 6.0}}
+    merged = mr.merge_state(local, remote, today)
+    ok(sorted(merged["alerted"]) == ["move:CAL", "move:TWFG"],
+       "handoff: the new block keeps the alerts the old block had already sent")
+    ok(merged["sends"]["count"] == 103, "handoff: the sent counter takes the higher number")
+    ok(merged.get("watch") == {"SKYD": 6.0}, "handoff: the watch list comes from the fresher copy")
+    stale = {"date": "2026-12-10",
+             "alerted": {"move:OLD": {"value": 9.0, "ts": "2026-12-10T10:00:00-05:00"}}}
+    ok(mr.merge_state(local, stale, today) == local, "handoff: yesterday's state is ignored")
+    ok(mr.merge_state(local, None, today) == local, "handoff: no GitHub copy leaves the checkout copy alone")
+
     print(f"\n{checks} checks passed")
