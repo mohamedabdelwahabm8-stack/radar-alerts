@@ -526,6 +526,25 @@ def should_alert(state: dict, kind: str, symbol: str, value: float, cfg: dict, s
     return False
 
 
+def cooldown_gate(seen: dict | None, pct: float, now: datetime, cfg: dict) -> bool:
+    """The owner's repeat rule: one alert per symbol per cooldown, and only once
+    the move has extended by alert_step_pct past the last one.
+
+    Off unless alert_cooldown_minutes is set, so the 10% ladder stays in charge
+    until he turns this on.
+    """
+    minutes = float(cfg.get("alert_cooldown_minutes") or 0)
+    if minutes <= 0 or not seen:
+        return True
+    step = float(cfg.get("alert_step_pct") or 3.0)
+    if pct < float(seen.get("value") or 0) + step - 1e-9:
+        return False
+    ts = parse_ts(seen.get("ts"))
+    if ts is None:
+        return True
+    return (now - ts).total_seconds() >= minutes * 60 - 1
+
+
 def move_step(pct: float | None, cfg: dict) -> float | None:
     """The rung of the ladder a move has reached: the entry threshold below the
     first step, then each 10% step (10, 20, 30, ...). None means below the bar."""
