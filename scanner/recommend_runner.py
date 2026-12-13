@@ -1,8 +1,12 @@
-"""Answer the recommendation command from its own five-minute workflow.
+"""Answer the recommendation command from its own listener block.
 
 Deliberately separate from the alert bot: this process reads the chat, replies
 to anything that looks like "SYMBOL PRICE", and exits. It never touches the
 alert state, the watch list or the alert workflow.
+
+It runs as a block of run_minutes (six blocks a day cover the clock), polling
+Telegram every 20 seconds, so a reply lands in under a minute instead of waiting
+for GitHub's cron, which fires late or not at all.
 
 Two things matter for trust:
 
@@ -160,6 +164,10 @@ def main() -> int:
         log.error("TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID missing")
         return 1
 
+    run_minutes = float(os.environ.get("RECOMMEND_RUN_MINUTES") or 240)
+    interval = float(os.environ.get("RECOMMEND_POLL_SECONDS") or 20)
+    deadline = time.monotonic() + run_minutes * 60
+
     gh = GitHub(gh_token, repo) if gh_token and repo else None
     state, sha = gh.read_state() if gh else ({}, None)
     if state.get("disabled"):
@@ -167,56 +175,67 @@ def main() -> int:
         return 0
 
     telegram = Telegram(token)
-    try:
-        updates = telegram.updates(state.get("offset"))
-    except RuntimeError as exc:
-        text = str(exc)
-        log.error("%s", text)
-        if "409" in text or "webhook" in text.lower():
-            state.update({"disabled": True, "reason": "telegram 409: a webhook is set on this bot",
-                          "at": state.get("at")})
-            if gh:
-                gh.write_state(state, sha)
-                gh.disable_workflow()
-        return 1
-
-    if not updates:
-        log.info("no new messages")
-        return 0
-
-    highest = max(int(u.get("update_id") or 0) for u in updates)
-    # A bot that has never read its queue can hold a backlog. On the first run
-    # anything older than a quarter of an hour is left alone, so a fresh test
-    # message is still answered while yesterday's messages are not.
-    first_run = not state.get("offset")
-    now = time.time()
-
+    log.info("listening for %.0f minute(s), polling every %.0fs, offset %s",
+             run_minutes, interval, state.get("offset"))
     symbols = None
     answered = 0
-    for update in updates:
-        message = update.get("message") or {}
-        if str((message.get("chat") or {}).get("id")) != chat_id:
-            continue
-        text = (message.get("text") or "").strip()
-        if not text:
-            continue
-        if first_run:
-            sent_at = int(message.get("date") or 0)
-            if sent_at and now - sent_at > 15 * 60:
-                log.info("first run: skipping a message from %d minutes ago", (now - sent_at) // 60)
-                continue
-        if symbols is None:
-            symbols = known_symbols()
-        reply = recommend.handle(text, lambda s: not symbols or s in symbols)
+    last_beat = time.monotonic()
+    while time.monotonic() < deadline:
         try:
-            telegram.send(chat_id, reply)
-            answered += 1
-            log.info("answered %r", text[:40])
+            updates = telegram.updates(state.get("offset"))
         except RuntimeError as exc:
-            log.error("send failed (%s)", exc)
-    if gh:
-        gh.write_state({"offset": highest + 1, "answered": answered}, sha)
-    log.info("updates %d, answered %d", len(updates), answered)
+            text = str(exc)
+            log.error("%s", text)
+            if "409" in text or "webhook" in text.lower():
+                state.update({"disabled": True, "reason": "telegram 409: a webhook is set on this bot"})
+                if gh:
+                    gh.write_state(state, sha)
+                    gh.disable_workflow()
+                return 1
+            time.sleep(interval * 3)
+            continue
+
+        if not updates:
+            if time.monotonic() - last_beat > 600:
+                log.info("still listening, %d answered so far", answered)
+                last_beat = time.monotonic()
+            time.sleep(interval)
+            continue
+
+        highest = max(int(u.get("update_id") or 0) for u in updates)
+        # A bot that has never read its queue can hold a backlog. On the first
+        # run anything older than a quarter of an hour is left alone, so a fresh
+        # test message is still answered while yesterday's messages are not.
+        first_run = not state.get("offset")
+        now = time.time()
+        for update in updates:
+            message = update.get("message") or {}
+            if str((message.get("chat") or {}).get("id")) != chat_id:
+                continue
+            text = (message.get("text") or "").strip()
+            if not text:
+                continue
+            if first_run:
+                sent_at = int(message.get("date") or 0)
+                if sent_at and now - sent_at > 15 * 60:
+                    log.info("first run: skipping a message from %d minutes ago", (now - sent_at) // 60)
+                    continue
+            if symbols is None:
+                symbols = known_symbols()
+            reply = recommend.handle(text, lambda s: not symbols or s in symbols)
+            try:
+                telegram.send(chat_id, reply)
+                answered += 1
+                log.info("answered %r", text[:40])
+            except RuntimeError as exc:
+                log.error("send failed (%s)", exc)
+        state["offset"] = highest + 1
+        if gh:
+            if gh.write_state(state, sha):
+                state, sha = gh.read_state()
+        time.sleep(interval)
+
+    log.info("block finished: %d answered, offset %s", answered, state.get("offset"))
     return 0
 
 
