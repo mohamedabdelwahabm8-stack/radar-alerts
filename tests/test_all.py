@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from scanner import card, indicators as ind, market_calendar as cal, movers, strategy
+from scanner import card, indicators as ind, market_calendar as cal, movers, recommend, strategy
 from scanner.config import load, load_movers
 from scanner.movers_runner import Universe, last_closed_bar, run_pass, wide_scan_merge
 import scanner.movers_runner as mr
@@ -1059,5 +1059,30 @@ if __name__ == "__main__":
              "alerted": {"move:OLD": {"value": 9.0, "ts": "2026-12-10T10:00:00-05:00"}}}
     ok(mr.merge_state(local, stale, today) == local, "handoff: yesterday's state is ignored")
     ok(mr.merge_state(local, None, today) == local, "handoff: no GitHub copy leaves the checkout copy alone")
+
+    # --- the recommendation command ---------------------------------------
+    card = recommend.handle("NXL 2.05", lambda s: s == "NXL")
+    ok("🟢 Buy — NXL" in card and "منطقة الدخول: 2.05" in card,
+       "recommend: the card names the symbol and the entry")
+    ok([l for l in card.splitlines() if l.startswith("1️⃣")][0].endswith("2.19"),
+       "recommend: +7% off 2.05 is 2.19")
+    ok([l for l in card.splitlines() if l.startswith("2️⃣")][0].endswith("2.36"),
+       "recommend: +15% rounds half up to 2.36, not 2.35")
+    ok([l for l in card.splitlines() if l.startswith("4️⃣")][0].endswith("2.77"),
+       "recommend: +35% off 2.05 is 2.77")
+    ok("1.95 / 1.91" in card, "recommend: the stops are -5% and -7% off the entry")
+    ok("ليست توصية" in card, "recommend: the card carries the disclaimer")
+    rng = recommend.handle("NXL 2.05 2.00", lambda s: True)
+    ok("منطقة الدخول: 2.00 – 2.05" in rng and "2️⃣ +15% → 2.36" in rng,
+       "recommend: a range shows low to high and prices off the top of it")
+    small = recommend.handle("OLOX 0.4523", lambda s: True)
+    ok("منطقة الدخول: 0.452" in small and "+7% → 0.484" in small,
+       "recommend: a sub-dollar entry keeps three decimals")
+    ok(recommend.handle("NXL", lambda s: True) == recommend.BAD_FORMAT,
+       "recommend: a bare symbol gets the format message")
+    ok(recommend.handle("NXL abc", lambda s: True) == recommend.BAD_FORMAT,
+       "recommend: a price that is not a number gets the format message")
+    ok(recommend.handle("ZZZZ 2.05", lambda s: s == "NXL") == recommend.BAD_FORMAT,
+       "recommend: an unknown symbol gets the format message")
 
     print(f"\n{checks} checks passed")
