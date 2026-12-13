@@ -70,10 +70,10 @@ def format_recommendation(symbol: str, low: Decimal, high: Decimal) -> str:
     stops = [entry * (Decimal(100 - pct) / Decimal(100)) for pct in STOPS]
     lines += [
         "",
-        "وقف الخسارة: -%d%% إلى -%d%% → %s / %s"
+        "مستويات الوقف المخططة: -%d%% إلى -%d%% → %s / %s"
         % (STOPS[0], STOPS[1], _fmt(stops[0], entry), _fmt(stops[1], entry)),
         "",
-        "الالتزام بالوقف شرط الدخول، وأقصى خسارة 7% على السهم.",
+        "الالتزام بالوقف شرط الدخول، والتنفيذ قد يختلف عن السعر المحدد.",
         "للتوضيح فقط، وليست توصية.",
     ]
     return "\n".join(lines)
