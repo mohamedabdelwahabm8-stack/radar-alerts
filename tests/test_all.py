@@ -1072,6 +1072,9 @@ if __name__ == "__main__":
        "recommend: +35% off 2.05 is 2.77")
     ok("1.95 / 1.91" in card, "recommend: the stops are -5% and -7% off the entry")
     ok("ليست توصية" in card, "recommend: the card carries the disclaimer")
+    ok("أقصى خسارة" not in card, "recommend: no line reads like a guarantee against a 7% loss")
+    ok("مستويات الوقف المخططة" in card and "التنفيذ قد يختلف عن السعر المحدد" in card,
+       "recommend: the stops are planned levels and the fill may differ")
     rng = recommend.handle("NXL 2.05 2.00", lambda s: True)
     ok("منطقة الدخول: 2.00 – 2.05" in rng and "2️⃣ +15% → 2.36" in rng,
        "recommend: a range shows low to high and prices off the top of it")
