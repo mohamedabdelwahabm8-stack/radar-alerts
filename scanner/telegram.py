@@ -43,6 +43,14 @@ class Telegram:
             raise TelegramError(f"{method}: {body.get('description') or r.text[:200]}")
         raise TelegramError(f"{method}: rate limited")
 
+    def get_updates(self, offset: int | None = None, limit: int = 10) -> list[dict]:
+        """The messages waiting for the bot, oldest first."""
+        data = {"limit": limit, "timeout": 0, "allowed_updates": '["message"]'}
+        if offset:
+            data["offset"] = offset
+        body = self._post("getUpdates", data)
+        return body.get("result") or []
+
     def send_message(self, text: str) -> dict:
         return self._post("sendMessage", {"chat_id": self.chat_id, "text": text, "disable_web_page_preview": True})
 
