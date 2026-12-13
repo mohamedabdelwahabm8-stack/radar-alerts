@@ -21,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from . import market_calendar as cal
+from . import recommend
 from . import volbuild
 from .config import load_movers
 from .movers import (
@@ -218,6 +219,45 @@ def freshen_state_at_startup(cfg: dict) -> None:
     save_state(cfg, merged)
     log.info("state at startup: %d alerted, %s sent today",
              len(merged.get("alerted") or {}), (merged.get("sends") or {}).get("count", 0))
+
+
+def poll_commands(cfg: dict, provider, tg) -> int:
+    """Answer any "SYMBOL PRICE" message waiting in the chat.
+
+    A separate path from the alerts: it reads updates, replies with the card and
+    remembers only the update offset. It never touches the watch list, and every
+    failure is logged and dropped so it cannot cost an alert.
+    """
+    if tg is None or not cfg.get("recommend_enabled", True):
+        return 0
+    today = datetime.now(NY).date().isoformat()
+    state = load_state(cfg, today)
+    offset = state.get("tg_offset")
+    updates = tg.get_updates(offset)
+    if not updates:
+        return 0
+    known = None
+    sent = 0
+    for update in updates:
+        state["tg_offset"] = int(update.get("update_id") or 0) + 1
+        message = update.get("message") or {}
+        if str((message.get("chat") or {}).get("id")) != str(tg.chat_id):
+            continue
+        text = (message.get("text") or "").strip()
+        if not text:
+            continue
+        if known is None:
+            try:
+                known = {s.upper() for s in provider.all_symbols()}
+            except Exception as exc:
+                log.warning("recommend: symbol list unavailable (%s)", exc)
+                known = set()
+        reply = recommend.handle(text, (lambda s: not known or s in known))
+        tg.send_message(reply)
+        sent += 1
+        log.info("recommend: answered %r", text[:40])
+    save_state(cfg, state)
+    return sent
 
 
 def log_alert(cfg: dict, mover, line: str, sent: bool) -> None:
@@ -724,6 +764,10 @@ def loop(cfg, provider, tg, run_for_minutes: float | None = None) -> None:
             log.exception("pass failed: %s", exc)
             time.sleep(30)
             continue
+        try:
+            poll_commands(cfg, provider, tg)
+        except Exception as exc:  # the command path must never cost an alert
+            log.warning("recommend path failed (%s)", exc)
         first_pass = False
         nap = cfg["poll_seconds"]
         if deadline:
