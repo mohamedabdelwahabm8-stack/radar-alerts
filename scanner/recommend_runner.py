@@ -183,9 +183,9 @@ def main() -> int:
     while time.monotonic() < deadline:
         try:
             updates = telegram.updates(state.get("offset"))
-        except RuntimeError as exc:
-            text = str(exc)
-            log.error("%s", text)
+        except Exception as exc:  # a network blip must not end a four-hour block
+            text = "%s: %s" % (type(exc).__name__, exc)
+            log.error("getUpdates failed (%s)", text)
             if "409" in text or "webhook" in text.lower():
                 state.update({"disabled": True, "reason": "telegram 409: a webhook is set on this bot"})
                 if gh:
@@ -227,12 +227,15 @@ def main() -> int:
                 telegram.send(chat_id, reply)
                 answered += 1
                 log.info("answered %r", text[:40])
-            except RuntimeError as exc:
-                log.error("send failed (%s)", exc)
+            except Exception as exc:
+                log.error("send failed (%s: %s)", type(exc).__name__, exc)
         state["offset"] = highest + 1
         if gh:
-            if gh.write_state(state, sha):
-                state, sha = gh.read_state()
+            try:
+                if gh.write_state(state, sha):
+                    state, sha = gh.read_state()
+            except Exception as exc:  # the offset is retried next round
+                log.error("state save failed (%s: %s)", type(exc).__name__, exc)
         time.sleep(interval)
 
     log.info("block finished: %d answered, offset %s", answered, state.get("offset"))
