@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -184,12 +185,11 @@ def main() -> int:
         return 0
 
     highest = max(int(u.get("update_id") or 0) for u in updates)
-    if not state.get("offset"):
-        # first ever run: remember where the queue ends, answer nothing
-        if gh:
-            gh.write_state({"offset": highest + 1, "drained_at": "first run"}, sha)
-        log.info("first run: drained %d old update(s) without answering", len(updates))
-        return 0
+    # A bot that has never read its queue can hold a backlog. On the first run
+    # anything older than a quarter of an hour is left alone, so a fresh test
+    # message is still answered while yesterday's messages are not.
+    first_run = not state.get("offset")
+    now = time.time()
 
     symbols = None
     answered = 0
@@ -200,6 +200,11 @@ def main() -> int:
         text = (message.get("text") or "").strip()
         if not text:
             continue
+        if first_run:
+            sent_at = int(message.get("date") or 0)
+            if sent_at and now - sent_at > 15 * 60:
+                log.info("first run: skipping a message from %d minutes ago", (now - sent_at) // 60)
+                continue
         if symbols is None:
             symbols = known_symbols()
         reply = recommend.handle(text, lambda s: not symbols or s in symbols)
