@@ -1,12 +1,19 @@
 name: radar-recommend
 
-# Answers a "SYMBOL PRICE" message in the chat every five minutes, all day.
+# Answers a "SYMBOL PRICE" message in the chat. Runs as a listener block of
+# run_minutes (six blocks a day cover the clock) and polls Telegram every 20
+# seconds, so a reply lands in under a minute. It does not use GitHub's cron:
+# that fires late or not at all.
+#
 # Separate from alerts.yml on purpose: this reads the chat, replies and exits.
 # It never touches the alert state, the watch list or the alert workflow.
 on:
-  schedule:
-    - cron: "*/5 * * * *"
   workflow_dispatch:
+    inputs:
+      run_minutes:
+        description: "How long to listen, in minutes"
+        required: false
+        default: "240"
 
 concurrency:
   group: radar-recommend
@@ -19,11 +26,11 @@ permissions:
 jobs:
   answer:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 250
     steps:
       - uses: actions/checkout@v4
 
-      - name: Answer what is waiting
+      - name: Listen for the command
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -31,5 +38,7 @@ jobs:
           APCA_API_SECRET_KEY: ${{ secrets.APCA_API_SECRET_KEY }}
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-        # standard library only: no pip install, so a run is a few seconds
+          RECOMMEND_RUN_MINUTES: ${{ github.event.inputs.run_minutes || '240' }}
+          RECOMMEND_POLL_SECONDS: "20"
+        # standard library only: no pip install, so the block starts at once
         run: python3 -m scanner.recommend_runner
