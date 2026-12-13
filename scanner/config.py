@@ -80,6 +80,9 @@ MOVERS_DEFAULTS: dict = {
     "rearm_below_pct": 4.5,         # a name that falls under this can alert on a fresh cross
     "max_alerts_per_poll": 20,      # ceiling per poll; the rest go out on the next one
     "send_gap_seconds": 1.0,        # pacing between sends to the same chat
+
+    # --- the recommendation command (separate path from the alerts) ------
+    "recommend_enabled": True,      # answer "NXL 2.05" with the card
     "volume_requires_up": True,         # a volume spike on a falling name is not an alert
 
     # --- jump off the rolling low ("قفزة") --------------------------------
