@@ -1,0 +1,35 @@
+name: radar-recommend
+
+# Answers a "SYMBOL PRICE" message in the chat every five minutes, all day.
+# Separate from alerts.yml on purpose: this reads the chat, replies and exits.
+# It never touches the alert state, the watch list or the alert workflow.
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: radar-recommend
+  cancel-in-progress: false
+
+permissions:
+  contents: write      # the update offset lives on the recommend-state branch
+  actions: write       # so a Telegram 409 can switch this workflow off by itself
+
+jobs:
+  answer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Answer what is waiting
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          APCA_API_KEY_ID: ${{ secrets.APCA_API_KEY_ID }}
+          APCA_API_SECRET_KEY: ${{ secrets.APCA_API_SECRET_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        # standard library only: no pip install, so a run is a few seconds
+        run: python3 -m scanner.recommend_runner
