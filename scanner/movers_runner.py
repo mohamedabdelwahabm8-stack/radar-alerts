@@ -764,10 +764,9 @@ def loop(cfg, provider, tg, run_for_minutes: float | None = None) -> None:
             log.exception("pass failed: %s", exc)
             time.sleep(30)
             continue
-        try:
-            poll_commands(cfg, provider, tg)
-        except Exception as exc:  # the command path must never cost an alert
-            log.warning("recommend path failed (%s)", exc)
+        # The recommendation command runs in its own workflow (recommend.yml):
+        # two getUpdates readers would confirm each other's messages, so this
+        # loop leaves the chat alone.
         first_pass = False
         nap = cfg["poll_seconds"]
         if deadline:
