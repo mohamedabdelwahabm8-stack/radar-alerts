@@ -1088,4 +1088,27 @@ if __name__ == "__main__":
     ok(recommend.handle("ZZZZ 2.05", lambda s: s == "NXL") == recommend.BAD_FORMAT,
        "recommend: an unknown symbol gets the format message")
 
+    # --- the split guard --------------------------------------------------
+    zc = {"symbol": "ZCMD", "price": 2.53, "prev_close": 0.0306}
+    r, f = mr.split_guard_rows([zc], {"ZCMD": [{"c": 2.54}, {"c": 2.5}]})
+    ok(r == 1 and f == 0 and abs(zc["prev_close"] - 2.54) < 1e-9,
+       "split guard: a pre-split previous close is restated in today's basis")
+    ok(abs((2.53 / zc["prev_close"] - 1) * 100) < 1,
+       "split guard: the restated close turns the fake +8168% into nothing")
+    future = {"symbol": "COHX", "price": 13.88, "prev_close": 13.025}
+    r, f = mr.split_guard_rows([future], {"COHX": [{"c": 52.1}, {"c": 50.48}]})
+    ok(f == 1 and future["prev_close"] is None,
+       "split guard: when the split has not happened yet the row is refused, not repriced")
+    real = {"symbol": "YSXT", "price": 3.34, "prev_close": 0.5299}
+    r, f = mr.split_guard_rows([real], {"YSXT": [{"c": 0.5}, {"c": 3.34}]})
+    ok(r == 1 and real["prev_close"] == 0.5 and (3.34 / 0.5 - 1) > 5,
+       "split guard: a genuine six-fold day keeps its alert")
+
+    class NoCall:
+        def _get(self, *a, **k):
+            raise AssertionError("the guard must not call the API when nothing is suspicious")
+
+    ok(mr.guard_split_rows(NoCall(), [{"symbol": "AAPL", "price": 200.0, "prev_close": 198.0}]) == 0,
+       "split guard: an ordinary row costs nothing")
+
     print(f"\n{checks} checks passed")
