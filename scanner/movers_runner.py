@@ -397,6 +397,57 @@ def wide_scan_merge(cfg: dict, provider, state: dict, now: datetime) -> list[str
     return list(watch)
 
 
+SPLIT_RATIO = 6.0
+
+
+def split_guard_rows(rows: list[dict], bars: dict) -> tuple[int, int]:
+    """Restate or refuse a row whose price and previous close sit in two bases.
+
+    A split between the two sessions turns an ordinary print into a fake
+    +8000%: ZCMD on Dec 14 read 0.0306 -> 2.53 because the previous close was
+    pre reverse-split. The adjusted series is only usable when its own latest
+    close matches today's price; when it does not, the split has not happened
+    yet and the raw previous close is the right one.
+    """
+    restated = refused = 0
+    for row in rows:
+        closes = [float(b["c"]) for b in (bars.get(row["symbol"].upper()) or [])]
+        if len(closes) >= 2 and abs(closes[-1] / row["price"] - 1) < 0.05:
+            row["prev_close"] = closes[-2]
+            row["prev_close_src"] = "split-adjusted"
+            restated += 1
+        else:
+            row["prev_close"] = None
+            row["prev_close_src"] = "suspect-split"
+            refused += 1
+    return restated, refused
+
+
+def guard_split_rows(provider, rows: list[dict]) -> int:
+    """Catch the split case before a card is built. Cheap: no suspect, no call."""
+    suspects = [r for r in rows
+                if r.get("prev_close") and r.get("price")
+                and (r["price"] / r["prev_close"] > SPLIT_RATIO
+                     or r["price"] / r["prev_close"] < 1 / SPLIT_RATIO)]
+    if not suspects:
+        return 0
+    bars: dict = {}
+    try:
+        body = provider._get("/v2/stocks/bars", {
+            "symbols": ",".join(r["symbol"] for r in suspects),
+            "timeframe": "1Day",
+            "start": (datetime.now(timezone.utc) - timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "limit": 10000, "feed": "sip", "adjustment": "split",
+        })
+        bars = body.get("bars") or {}
+    except Exception as exc:  # no bars means refuse, never guess
+        log.warning("split guard could not read daily bars (%s)", exc)
+    restated, refused = split_guard_rows(suspects, bars)
+    log.warning("split guard: %d row(s) over %.0fx, restated %d previous close(s), refused %d",
+                len(suspects), SPLIT_RATIO, restated, refused)
+    return restated + refused
+
+
 def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
              digest: bool = False) -> int:
     now = now or datetime.now(NY)
@@ -427,6 +478,7 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
             names = list(getattr(provider, "dropped_symbols", [])[-dropped_now:])
             log.warning("refused %d alert(s): no previous-session close to measure against: %s",
                         dropped_now, ", ".join(names[:12]) + (" ..." if len(names) > 12 else ""))
+        guard_split_rows(provider, rows)
         delayed_now = getattr(provider, "priced_from_consolidated", 0) - delayed_before
         if delayed_now:
             log.info("%d marks taken from the delayed consolidated tape (wide or stale IEX quote)",
