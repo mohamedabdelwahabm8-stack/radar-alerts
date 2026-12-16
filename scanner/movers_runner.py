@@ -713,11 +713,17 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
         spike = hit.get("spike")
         followup_n = hit.get("followup")
         pop = pop_by.get(symbol)
+        # the key is what the card prints, not the rung behind it: a fresh cross
+        # and a re-armed cross both read "حركة 5%", and two of those inside the
+        # window are the same message twice
         sig = ("move:" if mover is not None else "vol:") + symbol
         if mover is not None:
-            sig_level = hit.get("state_level")
+            shown = hit.get("level")
+            if shown is None:
+                shown = cfg.get("move_pct", 5)
+            sig_level = f"{float(shown):g}|{followup_n or 0}"
         else:
-            sig_level = round(float(spike.multiple), 1) if spike is not None else None
+            sig_level = f"vol|{round(float(spike.multiple), 1):g}" if spike is not None else None
         age = duplicate_within(recent, sig, sig_level, now, cfg)
         if age is not None:
             log.info("same card already sent %.1f min ago, not repeating: %s %s",
@@ -772,7 +778,8 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
                      ceiling, len(pop_by))
             break
         pop_sig = f"pop:{pop.symbol}"
-        age = duplicate_within(recent, pop_sig, round(float(pop.pct), 1), now, cfg)
+        pop_level = f"pop|{round(float(pop.pct), 1):g}"
+        age = duplicate_within(recent, pop_sig, pop_level, now, cfg)
         if age is not None:
             log.info("same jump card already sent %.1f min ago, not repeating: %s",
                      age, pop.symbol)
@@ -793,7 +800,7 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
         if ok:
             # next jump for this name is measured from here, not from the old low
             state.setdefault("pop", {})[pop.symbol] = {"ref": pop.price, "ts": now.isoformat()}
-            recent[pop_sig] = {"level": round(float(pop.pct), 1), "ts": now.isoformat()}
+            recent[pop_sig] = {"level": pop_level, "ts": now.isoformat()}
         log_alert(cfg, pop, line, ok)
         save_state(cfg, state)
         sent += 1
