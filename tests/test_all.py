@@ -1,6 +1,8 @@
 """Plain-python test suite: python3 tests/test_all.py (no pytest needed)."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import sys
@@ -551,6 +553,82 @@ def test_pop_alert():
     ok(lines[-1] == "⏰ الوقت | 11:55:00", "time last")
 
 
+# ------------------------------------ one card per move, one message per event --
+def test_duplicate_and_merge():
+    print("one card per move, one message per event")
+    cfg = load_movers(None)
+    now = datetime(2026, 12, 9, 11, 45, tzinfo=NY)
+
+    ok(movers.duplicate_within({}, "move:AAA", 5.0, now, cfg) is None,
+       "nothing sent yet is never a duplicate")
+    book = {"move:AAA": {"level": 5.0, "ts": (now - timedelta(minutes=2)).isoformat()}}
+    ok(movers.duplicate_within(book, "move:AAA", 5.0, now, cfg) == 2.0,
+       "the same card two minutes later is a duplicate")
+    ok(movers.duplicate_within(book, "move:AAA", 10.0, now, cfg) is None,
+       "the next rung is new information")
+    old = {"move:AAA": {"level": 5.0, "ts": (now - timedelta(minutes=6)).isoformat()}}
+    ok(movers.duplicate_within(old, "move:AAA", 5.0, now, cfg) is None,
+       "outside the five-minute window the same card goes out again")
+    ok(movers.duplicate_within(book, "move:AAA", 5.0, now, {"dedupe_minutes": 0}) is None,
+       "a zero window switches the guard off")
+
+    # WDC, Dec 15: two identical 5% cards six seconds apart
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg2 = load_movers(os.path.join(ROOT, "config.movers.fixture.json"))
+        cfg2["state_dir"] = tmp
+        cfg2["warmup_quiet"] = False
+        cfg2["baseline_digest"] = False
+        cfg2["enable_volume_alerts"] = False
+        cfg2["send_gap_seconds"] = 0
+        base = datetime(2026, 12, 9, 11, 45, tzinfo=NY)
+
+        def run(pct, minute):
+            provider = FixtureProvider(_one_mover_fixture(tmp, pct, tag=f"d{minute}"))
+            return run_pass(cfg2, provider, None, Universe(cfg2), dry_run=True,
+                            now=base + timedelta(minutes=minute))
+
+        ok(run(5.5, 0) == 1, "the first 5% card goes out")
+        ok(run(4.0, 1) == 0, "a dip under 4.5% arms the name")
+        ok(run(5.6, 2) == 0, "the same 5% card two minutes later is not repeated")
+        ok(run(5.6, 8) == 1, "after the window a fresh cross alerts again")
+
+    # a jump and the volume burst behind it are one message, not two
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg3 = load_movers(os.path.join(ROOT, "config.movers.fixture.json"))
+        cfg3["state_dir"] = tmp
+        cfg3["warmup_quiet"] = False
+        cfg3["baseline_digest"] = False
+        cfg3["send_gap_seconds"] = 0
+        cfg3["plan_card"] = False
+        cfg3["pop_enabled"] = True
+        cfg3["enable_volume_alerts"] = True
+        start = datetime(2026, 12, 9, 9, 30, tzinfo=NY)
+        bars = []
+        for i in range(27):
+            t = start + timedelta(minutes=5 * i)
+            if i == 26:
+                bars.append([t.isoformat(), 1.00, 1.12, 1.00, 1.10, 400000])
+            else:
+                bars.append([t.isoformat(), 1.00, 1.005, 0.995, 1.00, 1000])
+        path = os.path.join(tmp, "pop.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"symbol": "POPX",
+                       "sessions": [{"date": "2026-12-09", "bars": bars}],
+                       "snapshots": [{"symbol": "POPX", "price": "1.10", "pre_close": "1.00",
+                                      "volume": "900000", "turnover": "5000000",
+                                      "minute_volume": 50000}]}, fh)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            n = run_pass(cfg3, FixtureProvider(path), None, Universe(cfg3), dry_run=True,
+                         now=datetime(2026, 12, 9, 11, 46, tzinfo=NY))
+        out = buf.getvalue()
+        ok(n == 1, f"a jump and a volume burst send one message, not two ({n})")
+        ok(out.count("🔹 الرمز | POPX") == 1, "the symbol appears in exactly one card")
+        ok("⚡ قفزة" in out and "فوليوم" in out, "that one card carries both the volume and the jump")
+        ok(_read_state(tmp)["pop"]["POPX"]["ref"] == 1.10,
+           "the jump is remembered, so the next one measures from here")
+
+
 # ------------------------------------------------------------------ plan card --
 def test_plan_card():
     print("plan card")
@@ -931,6 +1009,7 @@ if __name__ == "__main__":
     test_digest()
     test_followups()
     test_pop_alert()
+    test_duplicate_and_merge()
     test_plan_card()
     test_run_deadline()
     test_volbuild()
