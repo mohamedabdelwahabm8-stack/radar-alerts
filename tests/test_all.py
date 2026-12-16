@@ -559,17 +559,17 @@ def test_duplicate_and_merge():
     cfg = load_movers(None)
     now = datetime(2026, 12, 9, 11, 45, tzinfo=NY)
 
-    ok(movers.duplicate_within({}, "move:AAA", 5.0, now, cfg) is None,
+    ok(movers.duplicate_within({}, "move:AAA", "5|0", now, cfg) is None,
        "nothing sent yet is never a duplicate")
-    book = {"move:AAA": {"level": 5.0, "ts": (now - timedelta(minutes=2)).isoformat()}}
-    ok(movers.duplicate_within(book, "move:AAA", 5.0, now, cfg) == 2.0,
+    book = {"move:AAA": {"level": "5|0", "ts": (now - timedelta(minutes=2)).isoformat()}}
+    ok(movers.duplicate_within(book, "move:AAA", "5|0", now, cfg) == 2.0,
        "the same card two minutes later is a duplicate")
-    ok(movers.duplicate_within(book, "move:AAA", 10.0, now, cfg) is None,
-       "the next rung is new information")
-    old = {"move:AAA": {"level": 5.0, "ts": (now - timedelta(minutes=6)).isoformat()}}
-    ok(movers.duplicate_within(old, "move:AAA", 5.0, now, cfg) is None,
+    ok(movers.duplicate_within(book, "move:AAA", "10|1", now, cfg) is None,
+       "a continuation at the next rung is new information")
+    old = {"move:AAA": {"level": "5|0", "ts": (now - timedelta(minutes=6)).isoformat()}}
+    ok(movers.duplicate_within(old, "move:AAA", "5|0", now, cfg) is None,
        "outside the five-minute window the same card goes out again")
-    ok(movers.duplicate_within(book, "move:AAA", 5.0, now, {"dedupe_minutes": 0}) is None,
+    ok(movers.duplicate_within(book, "move:AAA", "5|0", now, {"dedupe_minutes": 0}) is None,
        "a zero window switches the guard off")
 
     # WDC, Dec 15: two identical 5% cards six seconds apart
@@ -590,7 +590,10 @@ def test_duplicate_and_merge():
         ok(run(5.5, 0) == 1, "the first 5% card goes out")
         ok(run(4.0, 1) == 0, "a dip under 4.5% arms the name")
         ok(run(5.6, 2) == 0, "the same 5% card two minutes later is not repeated")
-        ok(run(5.6, 8) == 1, "after the window a fresh cross alerts again")
+        ok(run(4.0, 3) == 0, "another dip arms it again")
+        ok(run(12.0, 4) == 0,
+           "a re-armed cross still reads the same card, so it waits for the window (TE)")
+        ok(run(12.0, 8) == 1, "after the window the same cross goes out")
 
     # a jump and the volume burst behind it are one message, not two
     with tempfile.TemporaryDirectory() as tmp:
