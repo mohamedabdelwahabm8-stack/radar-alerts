@@ -557,9 +557,11 @@ def duplicate_within(recent: dict | None, sig: str, level, now: datetime,
 
     One case only: the same symbol, the same card and the same percentage twice
     within a few minutes (WDC, Dec 15: two identical 5% cards six seconds
-    apart, the second one priced off the delayed tape). This is not the repeat
-    rule and it never touches the 30-minute jump window; a different rung, or
-    the same rung after the window, still goes out.
+    apart, the second one priced off the delayed tape). level is whatever the
+    card prints, so two cards that read the same are caught even when the rung
+    behind them moved. This is not the repeat rule and it never touches the
+    30-minute jump window; a different card, or the same card after the window,
+    still goes out.
     """
     minutes = float(cfg.get("dedupe_minutes") or 0)
     if minutes <= 0 or not recent or level is None:
@@ -567,10 +569,7 @@ def duplicate_within(recent: dict | None, sig: str, level, now: datetime,
     prev = recent.get(sig) or {}
     if prev.get("level") is None:
         return None
-    try:
-        if abs(float(prev["level"]) - float(level)) > 1e-9:
-            return None
-    except (TypeError, ValueError):
+    if str(prev["level"]) != str(level):
         return None
     ts = parse_ts(prev.get("ts"))
     if ts is None:
