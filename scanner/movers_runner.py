@@ -37,6 +37,7 @@ from .movers import (
     record_alert,
     should_alert,
     cooldown_gate,
+    duplicate_within,
 )
 from .plan import format_plan, plan_from_bars
 from .providers import AlpacaProvider, FixtureProvider
@@ -200,6 +201,12 @@ def merge_state(local: dict, remote: dict | None, today: str) -> dict:
     for key in ("warmed", "last_bar", "bars_seeded_date", "wide_scan_at", "vol", "pop"):
         if key in remote and key not in local:
             out[key] = remote[key]
+    # the dedupe book has to survive the handoff too, or a block that starts
+    # right after another one can repeat the card the previous block just sent
+    recent = dict(remote.get("recent") or {})
+    recent.update(local.get("recent") or {})
+    if recent:
+        out["recent"] = recent
     if remote.get("watch"):
         out["watch"] = remote["watch"]
     return out
@@ -688,6 +695,11 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
     sent = 0
     ceiling = int(cfg.get("max_alerts_per_poll", 20))
     gap = float(cfg.get("send_gap_seconds", 1.0))
+    recent = state.setdefault("recent", {})
+    # a jump and the volume burst behind it are one event: whichever name is
+    # already going out with a card carries the jump line, and does not also
+    # get a jump card of its own a second later
+    pop_by = {p.symbol: p for p in pops}
     ordered = sorted(
         pending.items(),
         key=lambda kv: -((kv[1]["mover"].pct if kv[1].get("mover") else 0.0)),
@@ -700,6 +712,17 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
         mover = hit.get("mover")
         spike = hit.get("spike")
         followup_n = hit.get("followup")
+        pop = pop_by.get(symbol)
+        sig = ("move:" if mover is not None else "vol:") + symbol
+        if mover is not None:
+            sig_level = hit.get("state_level")
+        else:
+            sig_level = round(float(spike.multiple), 1) if spike is not None else None
+        age = duplicate_within(recent, sig, sig_level, now, cfg)
+        if age is not None:
+            log.info("same card already sent %.1f min ago, not repeating: %s %s",
+                     age, symbol, sig_level)
+            continue
         line = format_alert(
             mover,
             spike,
@@ -709,10 +732,12 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
             cfg=cfg,
             level=hit.get("level"),
             followup=followup_n or None,
+            pop=pop,
         )
         ok = False
         if dry_run or tg is None:
             print(line)
+            ok = True
         else:
             try:
                 tg.send_message(line)
@@ -728,6 +753,12 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
                          level=hit.get("state_level"), followup=bool(followup_n))
         if spike is not None:
             record_alert(state, "vol", symbol, spike.multiple, now)
+        if ok:
+            recent[sig] = {"level": sig_level, "ts": now.isoformat()}
+        if pop is not None and ok:
+            # the jump went out inside this card, so it is not sent again
+            pop_by.pop(symbol, None)
+            state.setdefault("pop", {})[symbol] = {"ref": pop.price, "ts": now.isoformat()}
         log_alert(cfg, mover or spike, line, ok)
         # Save as soon as a message is out. The loop retries a pass that raises,
         # and a state file that was only written at the end of the pass would
@@ -735,11 +766,17 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
         save_state(cfg, state)
         sent += 1
 
-    for pop in pops:
+    for pop in [p for p in pops if p.symbol in pop_by]:
         if sent >= ceiling:
             log.info("send ceiling %d reached; %d jump alert(s) wait for the next bar",
-                     ceiling, len(pops))
+                     ceiling, len(pop_by))
             break
+        pop_sig = f"pop:{pop.symbol}"
+        age = duplicate_within(recent, pop_sig, round(float(pop.pct), 1), now, cfg)
+        if age is not None:
+            log.info("same jump card already sent %.1f min ago, not repeating: %s",
+                     age, pop.symbol)
+            continue
         line = format_pop_alert(pop, cfg, liquidity=dollar_by.get(pop.symbol))
         ok = False
         if dry_run or tg is None:
@@ -756,6 +793,7 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
         if ok:
             # next jump for this name is measured from here, not from the old low
             state.setdefault("pop", {})[pop.symbol] = {"ref": pop.price, "ts": now.isoformat()}
+            recent[pop_sig] = {"level": round(float(pop.pct), 1), "ts": now.isoformat()}
         log_alert(cfg, pop, line, ok)
         save_state(cfg, state)
         sent += 1
