@@ -355,7 +355,8 @@ def format_alert(mover: Mover | None = None, spike: VolumeSpike | None = None,
                  minute_volume: float | None = None, pct: float | None = None,
                  liquidity: float | None = None, cfg: dict | None = None,
                  level: float | None = None,
-                 followup: int | None = None) -> str:
+                 followup: int | None = None,
+                 pop: Pop | None = None) -> str:
     """Stacked message in the shape he asked for, one field per line.
 
     🚀 شراء
@@ -399,6 +400,11 @@ def format_alert(mover: Mover | None = None, spike: VolumeSpike | None = None,
         lines.append(f"🔹 الحالة | حركة {threshold:g}%")
     else:
         lines.append(f"🔹 الحالة | فوليوم {spike.multiple:.1f}x")
+
+    if pop is not None:
+        # the same event seen twice: one message carrying both facts, instead of
+        # a jump card and a volume card landing in the chat at the same second
+        lines.append(f"⚡ قفزة | {pop.pct:.1f}% من {fmt_price(pop.ref)}")
 
     if pct is None:
         lines.append("🟢 الاتجاه | —")
@@ -543,6 +549,34 @@ def cooldown_gate(seen: dict | None, pct: float, now: datetime, cfg: dict) -> bo
     if ts is None:
         return True
     return (now - ts).total_seconds() >= minutes * 60 - 1
+
+
+def duplicate_within(recent: dict | None, sig: str, level, now: datetime,
+                     cfg: dict) -> float | None:
+    """Minutes since this exact card went out, when that is inside the window.
+
+    One case only: the same symbol, the same card and the same percentage twice
+    within a few minutes (WDC, Dec 15: two identical 5% cards six seconds
+    apart, the second one priced off the delayed tape). This is not the repeat
+    rule and it never touches the 30-minute jump window; a different rung, or
+    the same rung after the window, still goes out.
+    """
+    minutes = float(cfg.get("dedupe_minutes") or 0)
+    if minutes <= 0 or not recent or level is None:
+        return None
+    prev = recent.get(sig) or {}
+    if prev.get("level") is None:
+        return None
+    try:
+        if abs(float(prev["level"]) - float(level)) > 1e-9:
+            return None
+    except (TypeError, ValueError):
+        return None
+    ts = parse_ts(prev.get("ts"))
+    if ts is None:
+        return None
+    age = (now - ts).total_seconds() / 60.0
+    return age if age < minutes else None
 
 
 def move_step(pct: float | None, cfg: dict) -> float | None:
