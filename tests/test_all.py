@@ -631,6 +631,34 @@ def test_duplicate_and_merge():
         ok(_read_state(tmp)["pop"]["POPX"]["ref"] == 1.10,
            "the jump is remembered, so the next one measures from here")
 
+    # a dropped connection must not kill the pass: three passes died on
+    # ConnectionResetError from requests on Dec 16 and every alert behind them
+    # waited for the next poll
+    class _DropTelegram:
+        def __init__(self):
+            self.calls = 0
+
+        def send_message(self, text):
+            self.calls += 1
+            raise ConnectionResetError(104, "Connection reset by peer")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg4 = load_movers(os.path.join(ROOT, "config.movers.fixture.json"))
+        cfg4["state_dir"] = tmp
+        cfg4["warmup_quiet"] = False
+        cfg4["baseline_digest"] = False
+        cfg4["enable_volume_alerts"] = False
+        cfg4["send_gap_seconds"] = 0
+        cfg4["plan_card"] = False
+        dropper = _DropTelegram()
+        n = run_pass(cfg4, FixtureProvider(_one_mover_fixture(tmp, 6.0, tag="drop")), dropper,
+                     Universe(cfg4), dry_run=False,
+                     now=datetime(2026, 12, 9, 11, 45, tzinfo=NY))
+        ok(n == 1, "a dropped telegram connection does not abort the pass")
+        ok(dropper.calls == 1, "the send was attempted once")
+        ok("move:AUID" not in _read_state(tmp).get("alerted", {}),
+           "a send that failed is not recorded, so the next pass tries again")
+
 
 # ------------------------------------------------------------------ plan card --
 def test_plan_card():
