@@ -583,7 +583,7 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
                     tg.send_message(text)
                     ok_sent = True
                     note_send(state, now, "digest")
-                except TelegramError as exc:
+                except Exception as exc:  # a dropped connection is not the end of the pass
                     log.error("telegram failed (digest): %s", exc)
             for mover in baseline:
                 record_alert(state, "move", mover.symbol, mover.pct, now,
@@ -750,14 +750,16 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
                 ok = True
                 note_send(state, now, "alert")
                 time.sleep(gap)
-            except TelegramError as exc:
+            except Exception as exc:  # a dropped connection is not the end of the pass
                 log.error("telegram failed: %s", exc)
-        if mover is not None:
+        # only a message that actually went out is recorded: a failed send must
+        # stay unrecorded so the next pass tries the same alert again
+        if ok and mover is not None:
             if hit.get("rearm"):
                 state["alerted"].pop(f"move:{symbol}", None)
             record_alert(state, "move", symbol, mover.pct, now,
                          level=hit.get("state_level"), followup=bool(followup_n))
-        if spike is not None:
+        if ok and spike is not None:
             record_alert(state, "vol", symbol, spike.multiple, now)
         if ok:
             recent[sig] = {"level": sig_level, "ts": now.isoformat()}
@@ -795,7 +797,7 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
                 ok = True
                 note_send(state, now, "pop")
                 time.sleep(gap)
-            except TelegramError as exc:
+            except Exception as exc:  # a dropped connection is not the end of the pass
                 log.error("telegram failed: %s", exc)
         if ok:
             # next jump for this name is measured from here, not from the old low
