@@ -729,6 +729,9 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
             log.info("same card already sent %.1f min ago, not repeating: %s %s",
                      age, symbol, sig_level)
             continue
+        # one line per send with the key and what the book held for it: a repeat
+        # that gets through has to be explainable from the log alone
+        log.info("send %s key=%s book=%s", symbol, sig_level, recent.get(sig))
         line = format_alert(
             mover,
             spike,
