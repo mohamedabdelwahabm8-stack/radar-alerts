@@ -465,6 +465,15 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
     watched = wide_scan_merge(cfg, provider, state, now)
     if watched:
         symbols = list(dict.fromkeys(list(symbols) + watched))
+    # a manual block list for the day: a name with a corporate action (a reverse
+    # split the guard cannot see, a halt, a pending ticker change) is dropped
+    # before any rule runs, so nothing can alert on it
+    skip = {s.upper() for s in (cfg.get("skip_symbols") or [])}
+    if skip:
+        dropped = [s for s in symbols if s.upper() in skip]
+        if dropped:
+            symbols = [s for s in symbols if s.upper() not in skip]
+            log.info("skipping %d symbol(s) today: %s", len(dropped), ", ".join(sorted(dropped)))
     if not symbols:
         log.warning("empty universe, nothing to poll")
         return 0
