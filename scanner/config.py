@@ -123,6 +123,7 @@ MOVERS_DEFAULTS: dict = {
     "max_last_trade_age_minutes": 10.0, # an older IEX print hands the mark to the tape
     "stale_prev_close_max_days": 4,     # a close that is not the last session is rejected
     "symbols": [],                      # extra symbols always watched
+    "skip_symbols": [],                 # dropped for the day: reverse splits, halts, ticker changes
     "telegram_chat_id": "",
     "state_dir": "state",
     "log_level": "INFO",
