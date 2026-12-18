@@ -659,6 +659,23 @@ def test_duplicate_and_merge():
         ok("move:AUID" not in _read_state(tmp).get("alerted", {}),
            "a send that failed is not recorded, so the next pass tries again")
 
+    # a name on the day's block list never reaches a rule (reverse splits)
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg5 = load_movers(os.path.join(ROOT, "config.movers.fixture.json"))
+        cfg5["state_dir"] = tmp
+        cfg5["warmup_quiet"] = False
+        cfg5["baseline_digest"] = False
+        cfg5["enable_volume_alerts"] = False
+        cfg5["send_gap_seconds"] = 0
+        cfg5["plan_card"] = False
+        cfg5["skip_symbols"] = ["AUID"]
+        n = run_pass(cfg5, FixtureProvider(_one_mover_fixture(tmp, 400.0, tag="skip")), None,
+                     Universe(cfg5), dry_run=True,
+                     now=datetime(2026, 12, 9, 11, 45, tzinfo=NY))
+        ok(n == 0, "a symbol on the block list sends nothing, even at +400%")
+        ok("move:AUID" not in _read_state(tmp).get("alerted", {}),
+           "and it is not recorded either, so it can alert once it comes off the list")
+
 
 # ------------------------------------------------------------------ plan card --
 def test_plan_card():
