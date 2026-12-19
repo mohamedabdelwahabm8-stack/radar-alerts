@@ -404,38 +404,76 @@ def wide_scan_merge(cfg: dict, provider, state: dict, now: datetime) -> list[str
     return list(watch)
 
 
-SPLIT_RATIO = 6.0
+# A row whose price sits this far from its previous close is checked against
+# the split-adjusted daily series: a reverse split between the two sessions is
+# the only thing that produces a move like this without a real move behind it.
+SUSPECT_HIGH = 1.5          # price 50% above the previous close
+SUSPECT_LOW = 1 / 1.5       # ... or a third below it
+SPLIT_HARD = 6.0            # the old threshold: below this no real move reaches it
+# Even after the adjustment a move beyond this is not a day move, it is a basis
+# we could not resolve, and a card with it would be a wrong number.
+MAX_DAY_MOVE_PCT = 1000.0
 
 
-def split_guard_rows(rows: list[dict], bars: dict) -> tuple[int, int]:
+def _bar_date(value):
+    """The session date of a daily bar, in New York terms."""
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).astimezone(NY).date()
+    except (TypeError, ValueError):
+        return None
+
+
+def split_guard_rows(rows: list[dict], bars: dict, today=None) -> tuple[int, int]:
     """Restate or refuse a row whose price and previous close sit in two bases.
 
-    A split between the two sessions turns an ordinary print into a fake
-    +8000%: ZCMD on Dec 14 read 0.0306 -> 2.53 because the previous close was
-    pre reverse-split. The adjusted series is only usable when its own latest
-    close matches today's price; when it does not, the split has not happened
-    yet and the raw previous close is the right one.
+    A split between the two sessions turns an ordinary print into a fake move:
+    ZCMD on Dec 14 read 0.0306 -> 2.53 (+8000%), and on Dec 18 a 1:5 reverse
+    split would have read +400% and slipped under the old 6x test. The fix is
+    to take the previous close from the split-adjusted daily series, from the
+    session before today, whatever the size of the ratio.
+
+    The old rule stays as the fallback for a series with no dates: it is only
+    usable when its latest close matches today's price, and when it does not the
+    row is refused rather than repriced on a guess.
     """
+    today = today or datetime.now(NY).date()
     restated = refused = 0
     for row in rows:
-        closes = [float(b["c"]) for b in (bars.get(row["symbol"].upper()) or [])]
-        if len(closes) >= 2 and abs(closes[-1] / row["price"] - 1) < 0.05:
-            row["prev_close"] = closes[-2]
-            row["prev_close_src"] = "split-adjusted"
-            restated += 1
-        else:
+        raw = bars.get(row["symbol"].upper()) or []
+        closes = [float(b["c"]) for b in raw]
+        price = row.get("price")
+        prev_adj = None
+        if price:
+            dated = [(b.get("t"), float(b["c"])) for b in raw if b.get("t")]
+            if dated and len(dated) == len(raw):
+                before = [c for t, c in dated
+                          if (_bar_date(t) is not None and _bar_date(t) < today)]
+                if before:
+                    prev_adj = before[-1]
+            if prev_adj is None and len(closes) >= 2 and abs(closes[-1] / price - 1) < 0.05:
+                prev_adj = closes[-2]
+        if prev_adj is None or not price:
             row["prev_close"] = None
             row["prev_close_src"] = "suspect-split"
             refused += 1
+            continue
+        if abs((price / prev_adj - 1) * 100) > MAX_DAY_MOVE_PCT:
+            row["prev_close"] = None
+            row["prev_close_src"] = "suspect-split"
+            refused += 1
+            continue
+        row["prev_close"] = prev_adj
+        row["prev_close_src"] = "split-adjusted"
+        restated += 1
     return restated, refused
 
 
-def guard_split_rows(provider, rows: list[dict]) -> int:
+def guard_split_rows(provider, rows: list[dict], today=None) -> int:
     """Catch the split case before a card is built. Cheap: no suspect, no call."""
     suspects = [r for r in rows
                 if r.get("prev_close") and r.get("price")
-                and (r["price"] / r["prev_close"] > SPLIT_RATIO
-                     or r["price"] / r["prev_close"] < 1 / SPLIT_RATIO)]
+                and (r["price"] / r["prev_close"] > SUSPECT_HIGH
+                     or r["price"] / r["prev_close"] < SUSPECT_LOW)]
     if not suspects:
         return 0
     bars: dict = {}
@@ -447,11 +485,24 @@ def guard_split_rows(provider, rows: list[dict]) -> int:
             "limit": 10000, "feed": "sip", "adjustment": "split",
         })
         bars = body.get("bars") or {}
-    except Exception as exc:  # no bars means refuse, never guess
+    except Exception as exc:
         log.warning("split guard could not read daily bars (%s)", exc)
-    restated, refused = split_guard_rows(suspects, bars)
-    log.warning("split guard: %d row(s) over %.0fx, restated %d previous close(s), refused %d",
-                len(suspects), SPLIT_RATIO, restated, refused)
+    if not bars:
+        # No data to adjust against: keep the old rule, which only refuses the
+        # ratios that cannot be a real day move (ZCMD's +8000%). A name that is
+        # merely up 60% keeps its own previous close rather than losing its card.
+        hard = [r for r in suspects
+                if r["price"] / r["prev_close"] > SPLIT_HARD
+                or r["price"] / r["prev_close"] < 1 / SPLIT_HARD]
+        for row in hard:
+            row["prev_close"] = None
+            row["prev_close_src"] = "suspect-split"
+        log.warning("split guard: no daily bars; %d of %d suspect(s) refused at %.0fx",
+                    len(hard), len(suspects), SPLIT_HARD)
+        return len(hard)
+    restated, refused = split_guard_rows(suspects, bars, today=today)
+    log.warning("split guard: %d row(s) past %.1fx, restated %d previous close(s), refused %d",
+                len(suspects), SUSPECT_HIGH, restated, refused)
     return restated + refused
 
 
