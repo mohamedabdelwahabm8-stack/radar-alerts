@@ -15,6 +15,7 @@ NY = ZoneInfo("America/New_York")
 OPEN_TIME = time(9, 30)
 CLOSE_TIME = time(16, 0)
 EARLY_CLOSE = time(13, 0)
+LATE_SESSION_HOURS = 4      # on an early close the late session runs 13:00-17:00
 
 
 def _nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
@@ -106,11 +107,29 @@ def active_window(now: datetime | None = None, windows: list[dict] | None = None
     the Egyptian evening and night. A holiday or a weekend closes all of them.
     """
     now = (now or datetime.now(NY)).astimezone(NY)
-    if session_bounds(now.date()) is None:
+    bounds = session_bounds(now.date())
+    if bounds is None:
         return None
+    # an early close (Christmas Eve, the day after Thanksgiving) moves the
+    # regular close to 13:00 and the late session to 13:00-17:00; the fixed
+    # 16:00/20:00 wall clock would keep the bot polling a closed market
+    early = bounds[1].time() < CLOSE_TIME
+    late_end = None
+    if early:
+        late_end = (datetime.combine(now.date(), bounds[1].time(), NY)
+                    + timedelta(hours=LATE_SESSION_HOURS)).time()
     for window in windows or DEFAULT_WINDOWS:
-        start = datetime.combine(now.date(), _hm(window["start"]), NY)
-        end = datetime.combine(now.date(), _hm(window["end"]), NY)
+        start_t = _hm(window["start"])
+        end_t = _hm(window["end"])
+        if early:
+            name = window.get("name")
+            if name == "regular":
+                end_t = bounds[1].time()
+            elif name == "afterhours":
+                start_t = bounds[1].time()
+                end_t = late_end
+        start = datetime.combine(now.date(), start_t, NY)
+        end = datetime.combine(now.date(), end_t, NY)
         if start <= now < end:
             return window.get("name") or f"{window['start']}-{window['end']}"
     return None
