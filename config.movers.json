@@ -44,13 +44,5 @@
   "dedupe_minutes": 5,
   "alert_step_pct": 3.0,
   "recommend_enabled": false,
-  "skip_symbols": [
-    "DCX",
-    "WFF",
-    "ZNB",
-    "ZYN",
-    "AZI",
-    "COOT",
-    "RUBI"
-  ]
+  "skip_symbols": []
 }
