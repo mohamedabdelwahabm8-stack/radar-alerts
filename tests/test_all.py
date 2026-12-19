@@ -62,6 +62,24 @@ def test_calendar():
     ok(cal.next_open(datetime(2026, 12, 12, 12, 0, tzinfo=NY)).date() == date(2026, 12, 14),
        "next open skips the weekend")
 
+    # Christmas Eve 2026 is an early close: 13:00 regular, 13:00-17:00 late,
+    # and nothing after that (the fixed 16:00/20:00 clock would keep polling)
+    ok(date(2026, 12, 24) in cal.early_closes(2026), "Dec 24 2026 is a half day")
+    ok(cal.active_window(datetime(2026, 12, 24, 12, 30, tzinfo=NY)) == "regular",
+       "half day: still the regular session before 13:00")
+    ok(cal.active_window(datetime(2026, 12, 24, 13, 30, tzinfo=NY)) == "afterhours",
+       "half day: the late session starts at 13:00")
+    ok(cal.active_window(datetime(2026, 12, 24, 16, 30, tzinfo=NY)) == "afterhours",
+       "half day: 16:30 is still the late session, not a closed market")
+    ok(cal.active_window(datetime(2026, 12, 24, 17, 30, tzinfo=NY)) is None,
+       "half day: closed after 17:00")
+    ok(cal.session_bounds(date(2026, 12, 25)) is None, "Christmas Day 2026 has no session")
+    ok(cal.active_window(datetime(2026, 12, 25, 11, 0, tzinfo=NY)) is None,
+       "Christmas Day: no window at all")
+    ok(cal.session_bounds(date(2026, 12, 24))[1].hour == 13, "half day closes at 13:00")
+    ok(cal.next_open(datetime(2026, 12, 25, 9, 0, tzinfo=NY)).date() == date(2026, 12, 28),
+       "the next session after Christmas is Monday Dec 28")
+
 
 # ------------------------------------------------------------- indicators ---
 def test_indicators():
