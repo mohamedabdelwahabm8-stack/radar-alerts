@@ -1231,6 +1231,44 @@ if __name__ == "__main__":
     ok(r == 1 and real["prev_close"] == 0.5 and (3.34 / 0.5 - 1) > 5,
        "split guard: a genuine six-fold day keeps its alert")
 
+    # a 1:5 reverse split is below the old 6x test: DCX on Dec 18 read 0.10 ->
+    # 0.5821 (+480%) while its adjusted series runs 0.602 -> 0.6013
+    dcx = {"symbol": "DCX", "price": 0.5821, "prev_close": 0.10}
+    dcx_bars = {"DCX": [
+        {"t": "2026-12-15T05:00:00Z", "c": 0.9445},
+        {"t": "2026-12-16T05:00:00Z", "c": 0.7155},
+        {"t": "2026-12-17T05:00:00Z", "c": 0.602},
+        {"t": "2026-12-18T05:00:00Z", "c": 0.6013},
+    ]}
+    r, f = mr.split_guard_rows([dcx], dcx_bars, today=date(2026, 12, 18))
+    ok(r == 1 and f == 0 and abs(dcx["prev_close"] - 0.602) < 1e-9,
+       f"reverse split below the old threshold is restated, not alerted (prev {dcx['prev_close']})")
+    ok(abs((dcx["price"] / dcx["prev_close"] - 1) * 100) < 5,
+       "and the card reads a move near zero, not +480%")
+
+    # a real big move with no split keeps its own previous close
+    nbtx = {"symbol": "NBTX", "price": 19.91, "prev_close": 32.36}
+    nbtx_bars = {"NBTX": [
+        {"t": "2026-12-17T05:00:00Z", "c": 32.36},
+        {"t": "2026-12-18T05:00:00Z", "c": 19.7},
+    ]}
+    r, f = mr.split_guard_rows([nbtx], nbtx_bars, today=date(2026, 12, 18))
+    ok(r == 1 and f == 0 and abs(nbtx["prev_close"] - 32.36) < 1e-9,
+       "a genuine 39% drop keeps its real previous close, it is not refused")
+    ok(abs((nbtx["price"] / nbtx["prev_close"] - 1) * 100 + 38.5) < 1,
+       "and its percentage stays the real one")
+
+    # no data at all: the old rule still refuses the impossible ratios only
+    class _NoBars:
+        def _get(self, *a, **k):
+            raise RuntimeError("no data")
+
+    five_x = {"symbol": "AAAA", "price": 5.0, "prev_close": 1.0}
+    eight_x = {"symbol": "BBBB", "price": 8.0, "prev_close": 1.0}
+    n = mr.guard_split_rows(_NoBars(), [five_x, eight_x])
+    ok(n == 1 and eight_x["prev_close"] is None and five_x["prev_close"] == 1.0,
+       "without daily bars only the impossible ratio is refused, the 5x keeps its card")
+
     class NoCall:
         def _get(self, *a, **k):
             raise AssertionError("the guard must not call the API when nothing is suspicious")
