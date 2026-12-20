@@ -1058,6 +1058,60 @@ def test_alpaca_provider():
     ok(p.supports_minute_bars is False, "provider declares that bars are built locally")
 
 
+def test_extra_chats():
+    """The owner's chat is the only one that can fail a send; extras never cost him."""
+    from scanner import telegram as tgmod
+
+    calls = []
+    fail_ids = set()
+
+    class _Resp:
+        status_code = 200
+        def __init__(self, body):
+            self._body = body
+        def json(self):
+            return self._body
+
+    def fake_post(url, data=None, files=None, timeout=None):
+        cid = str((data or {}).get("chat_id"))
+        calls.append(cid)
+        if cid in fail_ids:
+            return _Resp({"ok": False, "description": "chat not found"})
+        return _Resp({"ok": True, "result": {"message_id": len(calls)}})
+
+    real_post = tgmod.requests.post
+    tgmod.requests.post = fake_post
+    try:
+        t = tgmod.Telegram("tok", "100", extra_chat_ids=["200", "100", " 300 "])
+        ok(t.extra_chat_ids == ["200", "300"], "extra chats: the owner's own id is not repeated")
+        calls.clear()
+        t.send_message("hello")
+        ok(calls == ["100", "200", "300"], "extra chats: owner first, then each extra, same text")
+        calls.clear()
+        t.send_message("his own question", fanout=False)
+        ok(calls == ["100"], "extra chats: an answer to his own question stays in his chat")
+        fail_ids.add("200")
+        calls.clear()
+        body = t.send_message("again")
+        ok(body.get("ok") is True and calls == ["100", "200", "300"],
+           "extra chats: a failed extra does not stop the others")
+        ok(t.extra_failures == 1, "extra chats: the failure is counted")
+        fail_ids.clear()
+        calls.clear()
+        tgmod.Telegram("tok", "100", extra_chat_ids=[]).send_message("solo")
+        ok(calls == ["100"], "no extra chats configured: one send, exactly as before")
+    finally:
+        tgmod.requests.post = real_post
+
+    os.environ["TELEGRAM_EXTRA_CHAT_IDS"] = "111, 222"
+    try:
+        ok(load_movers(None)["telegram_extra_chat_ids"] == ["111", "222"],
+           "env: TELEGRAM_EXTRA_CHAT_IDS becomes a list")
+    finally:
+        os.environ.pop("TELEGRAM_EXTRA_CHAT_IDS", None)
+    ok(load_movers(None)["telegram_extra_chat_ids"] == [], "env: unset means no extra chats")
+
+
 if __name__ == "__main__":
     test_calendar()
     test_indicators()
@@ -1081,6 +1135,7 @@ if __name__ == "__main__":
     test_volbuild()
     test_stale_bar_guard()
     test_alpaca_provider()
+    test_extra_chats()
     # --- the wide scan: every US equity, not just the screener's 100 ------
     class _WideProvider:
         name = "wide"

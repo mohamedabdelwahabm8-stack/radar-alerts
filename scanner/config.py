@@ -125,6 +125,7 @@ MOVERS_DEFAULTS: dict = {
     "symbols": [],                      # extra symbols always watched
     "skip_symbols": [],                 # dropped for the day: reverse splits, halts, ticker changes
     "telegram_chat_id": "",
+    "telegram_extra_chat_ids": [],   # extra chats that get the same alerts
     "state_dir": "state",
     "log_level": "INFO",
 }
@@ -140,6 +141,9 @@ def _apply_env(cfg: dict) -> dict:
     cfg["telegram_bot_token"] = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     if os.environ.get("TELEGRAM_CHAT_ID"):
         cfg["telegram_chat_id"] = os.environ["TELEGRAM_CHAT_ID"]
+    extra = os.environ.get("TELEGRAM_EXTRA_CHAT_IDS", "")
+    if extra.strip():
+        cfg["telegram_extra_chat_ids"] = [c.strip() for c in extra.split(",") if c.strip()]
     return cfg
 
 

@@ -260,7 +260,7 @@ def poll_commands(cfg: dict, provider, tg) -> int:
                 log.warning("recommend: symbol list unavailable (%s)", exc)
                 known = set()
         reply = recommend.handle(text, (lambda s: not known or s in known))
-        tg.send_message(reply)
+        tg.send_message(reply, fanout=False)   # an answer to his own question, not an alert
         sent += 1
         log.info("recommend: answered %r", text[:40])
     save_state(cfg, state)
@@ -963,7 +963,8 @@ def main(argv=None) -> int:
     )
 
     provider = build_provider(cfg)
-    tg = None if args.dry_run else Telegram(cfg["telegram_bot_token"], cfg["telegram_chat_id"])
+    tg = None if args.dry_run else Telegram(cfg["telegram_bot_token"], cfg["telegram_chat_id"],
+                                                 extra_chat_ids=cfg.get("telegram_extra_chat_ids"))
 
     if args.once:
         now = datetime.fromisoformat(args.now) if args.now else None
