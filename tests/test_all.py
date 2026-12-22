@@ -668,14 +668,53 @@ def test_duplicate_and_merge():
         cfg4["enable_volume_alerts"] = False
         cfg4["send_gap_seconds"] = 0
         cfg4["plan_card"] = False
+        cfg4["send_retry_seconds"] = 0        # no real waiting inside the suite
         dropper = _DropTelegram()
         n = run_pass(cfg4, FixtureProvider(_one_mover_fixture(tmp, 6.0, tag="drop")), dropper,
                      Universe(cfg4), dry_run=False,
                      now=datetime(2026, 12, 9, 11, 45, tzinfo=NY))
         ok(n == 1, "a dropped telegram connection does not abort the pass")
-        ok(dropper.calls == 1, "the send was attempted once")
+        ok(dropper.calls == 3, "the send is tried three times before it is given up on")
         ok("move:AUID" not in _read_state(tmp).get("alerted", {}),
            "a send that failed is not recorded, so the next pass tries again")
+        lost = os.path.join(tmp, "lost_alerts.jsonl")
+        ok(os.path.exists(lost), "a message that never went out is written to lost_alerts.jsonl")
+        with open(lost, encoding="utf-8") as fh:
+            rows = [json.loads(l) for l in fh if l.strip()]
+        ok(len(rows) == 1 and rows[0]["symbol"] == "AUID" and rows[0]["kind"] == "alert",
+           "the lost row names the symbol and the kind")
+        ok("Connection reset" in rows[0]["error"], "and keeps the exact error")
+
+    # a send that drops once and then goes through is not a lost alert
+    class _FlakyTelegram:
+        def __init__(self, fail_first=1):
+            self.calls = 0
+            self.fail_first = fail_first
+
+        def send_message(self, text):
+            self.calls += 1
+            if self.calls <= self.fail_first:
+                raise ConnectionResetError(104, "Connection reset by peer")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg6 = load_movers(os.path.join(ROOT, "config.movers.fixture.json"))
+        cfg6["state_dir"] = tmp
+        cfg6["warmup_quiet"] = False
+        cfg6["baseline_digest"] = False
+        cfg6["enable_volume_alerts"] = False
+        cfg6["send_gap_seconds"] = 0
+        cfg6["plan_card"] = False
+        cfg6["send_retry_seconds"] = 0
+        flaky = _FlakyTelegram()
+        n = run_pass(cfg6, FixtureProvider(_one_mover_fixture(tmp, 6.0, tag="flaky")), flaky,
+                     Universe(cfg6), dry_run=False,
+                     now=datetime(2026, 12, 9, 11, 46, tzinfo=NY))
+        ok(n == 1, "a single reset still delivers the alert")
+        ok(flaky.calls == 2, "the retry is what delivered it")
+        ok("move:AUID" in _read_state(tmp).get("alerted", {}),
+           "a delivered retry is recorded, so the next pass does not repeat it")
+        ok(not os.path.exists(os.path.join(tmp, "lost_alerts.jsonl")),
+           "nothing is written to lost_alerts when the retry works")
 
     # a name on the day's block list never reaches a rule (reverse splits)
     with tempfile.TemporaryDirectory() as tmp:

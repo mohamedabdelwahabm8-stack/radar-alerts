@@ -57,7 +57,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: alerts-${{ github.run_id }}
-          path: state/movers.jsonl
+          path: |
+            state/movers.jsonl
+            state/lost_alerts.jsonl
           if-no-files-found: ignore
           retention-days: 14
 
@@ -69,11 +71,18 @@ jobs:
           # a code push during a run moves main, so always rebase onto the
           # remote before writing state; the state file itself is ours
           cp state/movers.json /tmp/movers-state.json
+          # alerts that never reached Telegram are kept with the state, so a
+          # lost line is readable after the run instead of only in the log
+          if [ -f state/lost_alerts.jsonl ]; then cp state/lost_alerts.jsonl /tmp/lost-alerts.json; fi
           for attempt in 1 2 3; do
             git fetch -q origin main
             git reset -q --hard FETCH_HEAD
             cp /tmp/movers-state.json state/movers.json
             git add state/movers.json
+            if [ -f /tmp/lost-alerts.json ]; then
+              cp /tmp/lost-alerts.json state/lost_alerts.jsonl
+              git add state/lost_alerts.jsonl
+            fi
             if git diff --cached --quiet; then
               echo "state unchanged"
               exit 0

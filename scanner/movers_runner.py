@@ -273,6 +273,49 @@ def log_alert(cfg: dict, mover, line: str, sent: bool) -> None:
         fh.write(json.dumps({**mover.to_dict(), "line": line, "sent": sent}, ensure_ascii=False) + "\n")
 
 
+def log_lost(cfg: dict, now: datetime, kind: str, symbol: str | None, text: str, error: str) -> None:
+    """Keep every alert that never reached Telegram, so a lost line is visible."""
+    os.makedirs(cfg["state_dir"], exist_ok=True)
+    path = os.path.join(cfg["state_dir"], "lost_alerts.jsonl")
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"at": now.isoformat(), "kind": kind, "symbol": symbol,
+                             "error": error, "line": text}, ensure_ascii=False) + "\n")
+
+
+def send_with_retry(tg, text: str, cfg: dict, now: datetime, kind: str,
+                    symbol: str | None = None, tries: int = 3,
+                    delay: float | None = None, budget: dict | None = None) -> bool:
+    """Send one message; a dropped connection gets three tries a minute apart.
+
+    Telegram resets a connection now and then, and a single reset used to lose
+    the alert for good. After the last attempt the line goes to
+    state/lost_alerts.jsonl so the gap is recorded instead of vanishing. If a
+    whole run is failing (Telegram down), the first message that loses all three
+    tries flips budget["broken"], and the rest of that pass tries once so the
+    block does not sit in retries while the market moves.
+    """
+    if delay is None:
+        delay = float(cfg.get("send_retry_seconds", 60))
+    budget = budget if budget is not None else {}
+    attempts = 1 if budget.get("broken") else max(1, int(tries))
+    last = None
+    for attempt in range(1, attempts + 1):
+        try:
+            tg.send_message(text)
+            budget["broken"] = False
+            return True
+        except Exception as exc:
+            last = exc
+            log.warning("telegram failed (%s, attempt %d/%d): %s",
+                        symbol or kind, attempt, attempts, exc)
+            if attempt < attempts:
+                time.sleep(delay)
+    budget["broken"] = True
+    log.error("telegram lost: %s after %d attempt(s): %s", symbol or kind, attempts, last)
+    log_lost(cfg, now, kind, symbol, text, str(last))
+    return False
+
+
 def log_message(cfg: dict, kind: str, text: str, sent: bool, **extra) -> None:
     """Keep the exact text of a non-alert message (the digest) in the audit log."""
     os.makedirs(cfg["state_dir"], exist_ok=True)
@@ -509,6 +552,9 @@ def guard_split_rows(provider, rows: list[dict], today=None) -> int:
 def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
              digest: bool = False) -> int:
     now = now or datetime.now(NY)
+    # one pass = one retry budget: if Telegram is down for the whole pass, stop
+    # paying two minutes per message and record the losses instead
+    send_budget: dict = {}
     today = now.astimezone(NY).date().isoformat()
     feed = feed_for(cfg, now)
     state = load_state(cfg, today)
@@ -639,12 +685,9 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
                 print(text)
                 ok_sent = True
             else:
-                try:
-                    tg.send_message(text)
-                    ok_sent = True
+                ok_sent = send_with_retry(tg, text, cfg, now, "digest", budget=send_budget)
+                if ok_sent:
                     note_send(state, now, "digest")
-                except Exception as exc:  # a dropped connection is not the end of the pass
-                    log.error("telegram failed (digest): %s", exc)
             for mover in baseline:
                 record_alert(state, "move", mover.symbol, mover.pct, now,
                              level=move_step(mover.pct, cfg))
@@ -685,9 +728,10 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
                         print(card)
                         log.info("plan card for %s rendered", top.symbol)
                     else:
-                        tg.send_message(card)
-                        note_send(state, now, "plan")
-                        log.info("plan card for %s sent", top.symbol)
+                        if send_with_retry(tg, card, cfg, now, "plan", symbol=top.symbol,
+                                           budget=send_budget):
+                            note_send(state, now, "plan")
+                            log.info("plan card for %s sent", top.symbol)
                     log_alert(cfg, plan, card, True)
             except Exception as exc:  # a card is context, never a reason to fail the pass
                 log.warning("plan card unavailable (%s)", exc)
@@ -808,13 +852,11 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
             print(line)
             ok = True
         else:
-            try:
-                tg.send_message(line)
-                ok = True
+            ok = send_with_retry(tg, line, cfg, now, "alert", symbol=symbol,
+                                 budget=send_budget)
+            if ok:
                 note_send(state, now, "alert")
                 time.sleep(gap)
-            except Exception as exc:  # a dropped connection is not the end of the pass
-                log.error("telegram failed: %s", exc)
         # only a message that actually went out is recorded: a failed send must
         # stay unrecorded so the next pass tries the same alert again
         if ok and mover is not None:
@@ -855,13 +897,11 @@ def run_pass(cfg, provider, tg, universe: Universe, dry_run=False, now=None,
             print(line)
             ok = True
         else:
-            try:
-                tg.send_message(line)
-                ok = True
+            ok = send_with_retry(tg, line, cfg, now, "pop", symbol=pop.symbol,
+                                 budget=send_budget)
+            if ok:
                 note_send(state, now, "pop")
                 time.sleep(gap)
-            except Exception as exc:  # a dropped connection is not the end of the pass
-                log.error("telegram failed: %s", exc)
         if ok:
             # next jump for this name is measured from here, not from the old low
             state.setdefault("pop", {})[pop.symbol] = {"ref": pop.price, "ts": now.isoformat()}

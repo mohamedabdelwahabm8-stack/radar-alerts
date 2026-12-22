@@ -126,6 +126,7 @@ MOVERS_DEFAULTS: dict = {
     "skip_symbols": [],                 # dropped for the day: reverse splits, halts, ticker changes
     "telegram_chat_id": "",
     "telegram_extra_chat_ids": [],   # extra chats that get the same alerts
+    "send_retry_seconds": 60,          # wait between the three tries on a dropped send
     "state_dir": "state",
     "log_level": "INFO",
 }
