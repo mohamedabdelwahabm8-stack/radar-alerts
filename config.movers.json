@@ -41,7 +41,7 @@
   "wide_scan_batch": 500,
   "watch_max": 250,
   "alert_cooldown_minutes": 0,
-  "dedupe_minutes": 5,
+  "dedupe_minutes": 20,
   "alert_step_pct": 3.0,
   "recommend_enabled": false,
   "skip_symbols": []
