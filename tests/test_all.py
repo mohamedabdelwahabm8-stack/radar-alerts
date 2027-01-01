@@ -1299,6 +1299,20 @@ if __name__ == "__main__":
     ok(mr.merge_state(local, stale, today) == local, "handoff: yesterday's state is ignored")
     ok(mr.merge_state(local, None, today) == local, "handoff: no GitHub copy leaves the checkout copy alone")
 
+    # the dedupe book: newest entry wins, whichever copy it came from
+    local_d = {"date": today,
+               "recent": {"move:KOS": {"level": "5|0", "ts": "2026-12-31T04:58:12-05:00"},
+                          "move:AAA": {"level": "5|0", "ts": "2026-12-31T09:00:00-05:00"}}}
+    remote_d = {"date": today,
+                "recent": {"move:KOS": {"level": "5|0", "ts": "2026-12-31T08:35:47-05:00"},
+                           "move:BBB": {"level": "10|1", "ts": "2026-12-31T08:40:00-05:00"}}}
+    merged_d = mr.merge_state(local_d, remote_d, today)
+    ok(merged_d["recent"]["move:KOS"]["ts"] == "2026-12-31T08:35:47-05:00",
+       "handoff: the dedupe book takes the newer copy, so the card just sent is not repeated")
+    ok(merged_d["recent"]["move:AAA"]["ts"] == "2026-12-31T09:00:00-05:00",
+       "handoff: a newer checkout entry survives an older GitHub copy")
+    ok("move:BBB" in merged_d["recent"], "handoff: a card only GitHub knows about is kept")
+
     # --- the recommendation command ---------------------------------------
     card = recommend.handle("NXL 2.05", lambda s: s == "NXL")
     ok("🟢 Buy — NXL" in card and "منطقة الدخول: 2.05" in card,

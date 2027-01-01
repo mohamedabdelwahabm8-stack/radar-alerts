@@ -203,8 +203,15 @@ def merge_state(local: dict, remote: dict | None, today: str) -> dict:
             out[key] = remote[key]
     # the dedupe book has to survive the handoff too, or a block that starts
     # right after another one can repeat the card the previous block just sent
-    recent = dict(remote.get("recent") or {})
-    recent.update(local.get("recent") or {})
+    # entry by entry, newest timestamp wins: the checkout copy is only as fresh
+    # as the last commit, and on Dec 31 a block that started 28 seconds after
+    # the previous one stopped inherited an older KOS entry from its checkout
+    # and sent the same 5% card again 8 minutes later
+    recent = dict(local.get("recent") or {})
+    for key, entry in (remote.get("recent") or {}).items():
+        current = recent.get(key)
+        if not current or str(entry.get("ts") or "") >= str(current.get("ts") or ""):
+            recent[key] = entry
     if recent:
         out["recent"] = recent
     if remote.get("watch"):
